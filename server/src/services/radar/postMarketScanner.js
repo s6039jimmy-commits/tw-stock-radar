@@ -24,10 +24,34 @@ function fmtPct(v) {
   return `${n >= 0 ? '+' : ''}${n.toFixed(2)}`;
 }
 
+/** 週五收盤後下一交易日是下週一：禁止講「明天／明日」 */
+export const getPostSessionLabels = () => {
+  const tw = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Taipei' }));
+  const isFriday = tw.getDay() === 5;
+  if (isFriday) {
+    return {
+      isFriday: true,
+      observeLabel: '下周觀察',
+      actionLabel: '下周應對',
+      titleSuffix: '盤後整理／下周觀察',
+      nextOpen: '下週一開盤',
+      horizonWord: '下周'
+    };
+  }
+  return {
+    isFriday: false,
+    observeLabel: '明日觀察',
+    actionLabel: '明日應對',
+    titleSuffix: '盤後整理／明日觀察',
+    nextOpen: '明天開盤',
+    horizonWord: '明日'
+  };
+};
+
 /**
- * 14:05：以「今日台股收盤」為主，美股／期貨只當明日觀察參考（可背離）
+ * 14:05：以「今日台股收盤」為主，美股／期貨只當後續觀察參考（可背離）
  */
-function buildPostBias({ tseChange, tsmcChange, change6208, soxChange, tsmChange, nqChange }) {
+function buildPostBias({ tseChange, tsmcChange, change6208, soxChange, tsmChange, nqChange }, session = getPostSessionLabels()) {
   const tw = parseFloat(tseChange) || 0;
   const tsmc = parseFloat(tsmcChange) || 0;
   const etf = parseFloat(change6208) || 0;
@@ -53,16 +77,17 @@ function buildPostBias({ tseChange, tsmcChange, change6208, soxChange, tsmChange
   const usRed = sox < 0 && tsm < 0;
   const divergeTwUpUsDown = twGreen && usRed;
   const divergeTwDownUsUp = twRed && usGreen;
+  const next = session.nextOpen;
 
   let bias = 'neutral';
   let note = '';
 
   if (divergeTwUpUsDown) {
     bias = tw >= 0.5 ? 'bull' : 'neutral';
-    note = '今日台股偏強、外盤偏弱，屬常見背離；明日先看台股自身能否續強，不要死跟美股。';
+    note = `今日台股偏強、外盤偏弱，屬常見背離；${next}先看台股自身能否續強，不要死跟美股。`;
   } else if (divergeTwDownUsUp) {
     bias = tw <= -0.5 ? 'bear' : 'neutral';
-    note = '今日台股偏弱、外盤偏強，明日也不要只因美股紅就無腦看多。';
+    note = `今日台股偏弱、外盤偏強，${session.horizonWord}也不要只因美股紅就無腦看多。`;
   } else if (score >= 4 || (twScore >= 2 && usScore >= 0)) {
     bias = 'bull';
   } else if (score <= -4 || (twScore <= -2 && usScore <= 0)) {
@@ -72,13 +97,14 @@ function buildPostBias({ tseChange, tsmcChange, change6208, soxChange, tsmChange
   return { bias, score, note, divergeTwUpUsDown, divergeTwDownUsUp, twScore, usScore };
 }
 
-function chaseCallForPost(bias, tseChange, score) {
+function chaseCallForPost(bias, tseChange, score, session = getPostSessionLabels()) {
   const tw = parseFloat(tseChange) || 0;
+  const next = session.nextOpen;
   if (bias === 'bull') {
     if (tw >= 1.0 || score >= 6) {
       return {
-        chase: '【可以追】— 今日結構夠強，明日開穩就可偏多接；強勢股／006208 可跟。',
-        action: '【偏多操作／可接可加】— 開盤站穩今日收盤附近就能做；不必每次都喊不能追。'
+        chase: `【可以追】— 今日結構夠強，${next}開穩就可偏多接；強勢股／006208 可跟。`,
+        action: `【偏多操作／可接可加】— ${next}站穩今日收盤附近就能做；不必每次都喊不能追。`
       };
     }
     return {
@@ -99,52 +125,56 @@ function chaseCallForPost(bias, tseChange, score) {
     };
   }
   return {
-    chase: '【先看半小時再決定】— 今天沒一邊倒，開盤後看量價再選邊。',
+    chase: `【先看半小時再決定】— 今天沒一邊倒，${next}後看量價再選邊。`,
     action: '【有持股續抱，空手等方向】— 中性就等，不是預設不能追。'
   };
 }
 
-function generatePostMarketRuleBased(ctx) {
+function generatePostMarketRuleBased(ctx, session = getPostSessionLabels()) {
   const {
     tseClose, tseChange, tsePointsStr, price56, change56, price6208, change6208,
     tsmcChange, soxChange, tsmChange, nqChange, topNewsTitle
   } = ctx;
-  const { bias, note, score } = buildPostBias(ctx);
-  const { chase, action } = chaseCallForPost(bias, tseChange, score);
+  const { bias, note, score } = buildPostBias(ctx, session);
+  const { chase, action } = chaseCallForPost(bias, tseChange, score, session);
   const newsBit = topNewsTitle ? `今天消息面也在看「${topNewsTitle}」。` : '';
   const dataBit = `加權 ${tseClose}（${tsePointsStr}／${fmtPct(tseChange)}%）、006208 ${fmtPct(change6208)}%、0056 ${fmtPct(change56)}%、2330 ${fmtPct(tsmcChange)}%；外盤參考費半 ${fmtPct(soxChange)}%、TSM ${fmtPct(tsmChange)}%、NQ ${fmtPct(nqChange)}%`;
 
   if (bias === 'bull') {
     return [
-      '• 今日結構／明日觀察：【震盪偏多】',
+      `• 今日結構／${session.observeLabel}：【震盪偏多】`,
       `• 今天漲跌核心原因：${dataBit}。台股今日結構偏多。${note || ''}${newsBit}`,
       `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%。`,
       `• 能不能追：${chase}`,
-      `• 明日應對：${action}`
+      `• ${session.actionLabel}：${action}`
     ].join('\n');
   }
 
   if (bias === 'bear') {
     return [
-      '• 今日結構／明日觀察：【震盪偏空】',
+      `• 今日結構／${session.observeLabel}：【震盪偏空】`,
       `• 今天漲跌核心原因：${dataBit}。台股今日結構偏弱。${note || ''}${newsBit}`,
       `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%。`,
       `• 能不能追：${chase}`,
-      `• 明日應對：${action}`
+      `• ${session.actionLabel}：${action}`
     ].join('\n');
   }
 
   return [
-    '• 今日結構／明日觀察：【高檔震盪／多空拉鋸】',
+    `• 今日結構／${session.observeLabel}：【高檔震盪／多空拉鋸】`,
     `• 今天漲跌核心原因：${dataBit}。方向還沒一邊倒。${note || ''}${newsBit}`,
     `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%。`,
     `• 能不能追：${chase}`,
-    `• 明日應對：${action}`
+    `• ${session.actionLabel}：${action}`
   ].join('\n');
 }
 
-function sanitizePostVerdict(text, bias) {
+function sanitizePostVerdict(text, bias, session = getPostSessionLabels()) {
   if (!text) return text;
+  if (session.isFriday && /(明天|明日)/.test(text)) {
+    logger.warn('PostMarket', '週五推播仍出現明天／明日，改採規則引擎');
+    return null;
+  }
   if (bias === 'bull' && /(明天一定跌|全面崩盤|趕快砍光|空方全面殺盤)/.test(text)) {
     logger.warn('PostMarket', 'AI 在偏多結構下過度唱空，改採規則引擎');
     return null;
@@ -167,7 +197,8 @@ export const runPostMarketScan = async () => {
     return false;
   }
 
-  logger.info('PostMarket', '📊 執行 14:05 盤後整理／明日觀察推播...');
+  const session = getPostSessionLabels();
+  logger.info('PostMarket', `📊 執行 14:05 ${session.titleSuffix}推播...${session.isFriday ? '（週五，改講下周）' : ''}`);
 
   const hasTarget = LINE_CHANNEL_ID || process.env.LINE_CHANNEL_ID || process.env.LINE_CHANNEL_ACCESS_TOKEN || (process.env.ENABLE_TELEGRAM === 'true' && process.env.TELEGRAM_CHAT_ID);
   if (!hasTarget) {
@@ -240,10 +271,10 @@ export const runPostMarketScan = async () => {
       tseClose, tseChange, tsePointsStr, price56, change56, price6208, change6208,
       tsmcChange, soxChange, tsmChange, nqChange, topNewsTitle: news?.[0]?.title
     };
-    const { bias, score, note } = buildPostBias(ruleCtx);
-    logger.info('PostMarket', `14:05 風向 bias=${bias} score=${score} note=${note || '-'} TW=${tseChange}% SOX=${soxChange}%`);
+    const { bias, score, note } = buildPostBias(ruleCtx, session);
+    logger.info('PostMarket', `14:05 風向 bias=${bias} score=${score} friday=${session.isFriday} note=${note || '-'} TW=${tseChange}% SOX=${soxChange}%`);
 
-    let aiVerdict = generatePostMarketRuleBased(ruleCtx);
+    let aiVerdict = generatePostMarketRuleBased(ruleCtx, session);
 
     const biasDirective = bias === 'bull'
       ? `【綜合判定＝偏多 score ${score}】「能不能追」必須給偏多答案：強勢寫【可以追】，普通偏多寫【可以逢回接】。禁止再寫「不能追／不建議追」。${note || ''}`
@@ -251,15 +282,19 @@ export const runPostMarketScan = async () => {
         ? `【綜合判定＝偏空 score ${score}】「能不能追」才寫【不能追】或【先別追】。${note || ''}`
         : `【綜合判定＝中性 score ${score}】「能不能追」寫【先看半小時再決定】，不要預設不能追。${note || ''}`;
 
+    const fridayBan = session.isFriday
+      ? `\n【週五最高禁令】今天是週五，台股明天休市！全文禁止出現「明天」「明日」；一律改用「下周／下週一開盤／周末後」。標題與條目用「${session.observeLabel}」「${session.actionLabel}」。\n`
+      : '';
+
     if (process.env.GEMINI_API_KEY) {
       try {
         const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
         const prompt = `${buildPushSystemPreamble('14:05 盤後整理推播')}
 
 今日台股已收盤。這則要和 08:40 盤前風向同一個人、同一套溫和語氣。
-重點是「今日結構＋明日觀察」，不是算命「明天一定漲／跌」。
+重點是「今日結構＋${session.observeLabel}」，不是算命保證漲跌。
 台股今日收盤權重最高；美股／期貨只是參考，歷史上常有台股與美股不同步，遇到背離要明說。
-
+${fridayBan}
 ${biasDirective}
 
 【今日台股收盤（主軸）】：
@@ -269,7 +304,7 @@ ${biasDirective}
 - 台積電 2330：NT$ ${tsmcPrice} (${tsmcSign}${tsmcChange}%)
 - 鴻海 2317：NT$ ${honhaiPrice} (${honhaiSign}${honhaiChange}%)
 
-【外盤參考（可與台股背離；今晚美股尚未開盤前勿說太滿）】：
+【外盤參考（可與台股背離；勿說太滿）】：
 - 費半 ^SOX：${soxSign}${soxChange}%
 - 台積電 ADR TSM：${tsmSign}${tsmChange}%
 - 小那期 NQ=F：${nqSign}${nqChange}%
@@ -278,13 +313,13 @@ ${biasDirective}
 ${newsText || '暫無重大新聞'}
 
 【輸出格式｜只准五行】：
-• 今日結構／明日觀察：【震盪偏多】或【震盪偏空】或【高檔震盪】
+• 今日結構／${session.observeLabel}：【震盪偏多】或【震盪偏空】或【高檔震盪】
 • 今天漲跌核心原因：用真實數據＋要聞；有台／美背離要點出
 • 0056 / 006208 現況：一句話
 • 能不能追：必須選邊——【可以追】／【可以逢回接】／【先看半小時再決定】／【先別追】／【不能追】；禁止每次都寫不能追
-• 明日應對：跟「能不能追」一致給動作；語氣正常，不要嗆
+• ${session.actionLabel}：跟「能不能追」一致給動作；語氣正常，不要嗆；時間點用「${session.nextOpen}」
 
-【禁止】：明天一定漲／一定跌；偏多還說不能追；只會跟美股喊；投資盈虧自負。`;
+【禁止】：保證漲跌；偏多還說不能追；只會跟美股喊；投資盈虧自負${session.isFriday ? '；禁止「明天／明日」' : ''}。`;
 
         const candidateModels = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.1-flash-lite'];
         for (const modelName of candidateModels) {
@@ -294,7 +329,7 @@ ${newsText || '暫無重大新聞'}
               generationConfig: { temperature: 0.2 }
             });
             const res = await model.generateContent(prompt);
-            const text = sanitizePostVerdict(res.response.text().trim(), bias);
+            const text = sanitizePostVerdict(res.response.text().trim(), bias, session);
             if (text) {
               aiVerdict = text;
               break;
@@ -309,7 +344,7 @@ ${newsText || '暫無重大新聞'}
     }
 
     const dataLine = `加權 ${tseClose} (${tsePointsStr}/${tseSign}${tseChange}%)｜0056 ${sign56}${change56}%｜006208 ${sign6208}${change6208}%｜2330 ${tsmcSign}${tsmcChange}%｜外盤 SOX ${soxSign}${soxChange}% TSM ${tsmSign}${tsmChange}%`;
-    const html = `🎯 <b>財神熊｜14:05 盤後整理／明日觀察 — ${today}</b>
+    const html = `🎯 <b>財神熊｜14:05 ${session.titleSuffix} — ${today}</b>
 
 <b>📌 今日收盤概況：</b>
 • <b>加權指數：</b><code>${tseClose} 點 (${tsePointsStr} 點 / ${tseSign}${tseChange}%) | 成交約 ${tseValBillion} 億</code>
@@ -322,10 +357,11 @@ ${aiVerdict}`;
 
     const ok = await sendHTML(html);
     if (ok) {
+      const horizon = session.horizonWord;
       await savePushContext({
         type: 'postmarket',
         bias,
-        summary: bias === 'bull' ? '今日台股結構偏多，明日觀察續抱／逢回' : bias === 'bear' ? '今日台股結構偏弱，明日先防禦' : '今日震盪拉鋸，明日先觀察',
+        summary: bias === 'bull' ? `今日台股結構偏多，${horizon}觀察續抱／逢回` : bias === 'bear' ? `今日台股結構偏弱，${horizon}先防禦` : `今日震盪拉鋸，${horizon}先觀察`,
         dataLine,
         verdict: aiVerdict
       });
