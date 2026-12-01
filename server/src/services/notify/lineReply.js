@@ -3,6 +3,7 @@ import YahooFinance from 'yahoo-finance2';
 import { logger } from '../../utils/logger.js';
 import { getQuote } from '../fugle/marketData.js';
 import { fetchTopHeadlines, fetchNewsByTicker } from '../news/cnyesNews.js';
+import { fetchNewsForStock } from '../news/googleNews.js';
 import { GoogleGenerativeAI, HarmCategory, HarmBlockThreshold } from '@google/generative-ai';
 
 const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
@@ -315,11 +316,61 @@ const callByChangePct = (changePct) => {
   return '整理中，先看半小時再选边，不是預設不能追。';
 };
 
-/** 美股／台股共用短回格式 */
-const formatTickerSnapReply = ({ symbol, name, price, changePct, currency }) => {
+const ETF_MOVE_HINTS = {
+  QQQM: '多半跟納指／大型科技股連動',
+  QQQ: '多半跟納指科技股連動',
+  TQQQ: '納指 Triple 槓桿，跟科技股波動放大',
+  SQQQ: '納指反向槓桿，科技股弱它往往偏強',
+  EWT: '追蹤台股，常跟台積電／加權走勢連動',
+  SPY: '跟標普 500 連動',
+  VOO: '跟標普 500 連動',
+  IWM: '跟美股小型股連動',
+  SOXX: '跟美股半導體族群連動',
+  TSM: '台積電 ADR，常跟費半／台股權值氣氛連動',
+  NVDA: '輝達本身與 AI／半導體情緒連動很重'
+};
+
+const withTimeout = (promise, ms = 2500) =>
+  Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), ms))]);
+
+/** 抓一句漲跌原因（新聞優先，沒有再用 ETF／結構提示） */
+const buildMoveReason = async ({ symbol, name, changePct, isUS = false }) => {
+  const pct = parseFloat(changePct) || 0;
+  const up = pct >= 0;
+  const sym = String(symbol || '').toUpperCase().replace(/^\^/, '');
+
+  let title = '';
+  try {
+    const newsPromise = isUS || /^[A-Z]/.test(sym)
+      ? fetchNewsForStock(sym, name || sym)
+      : fetchNewsByTicker(sym, 3);
+    const news = await withTimeout(newsPromise, 2500);
+    title = (news?.[0]?.title || '').replace(/\s+/g, ' ').trim();
+    if (title.length > 42) title = `${title.slice(0, 42)}…`;
+  } catch (e) {
+    // ignore
+  }
+
+  if (title) {
+    return up
+      ? `這一波偏漲，主因大概和「${title}」有關。`
+      : `這一波偏跌，主因大概和「${title}」有關。`;
+  }
+
+  const hint = ETF_MOVE_HINTS[sym];
+  if (hint) {
+    return up ? `${hint}，這一輪跟著走強。` : `${hint}，這一輪跟著回檔。`;
+  }
+
+  return up ? '短線買盤偏熱，先看量價能不能續住。' : '短線賣壓較重，先看有沒有止穩。';
+};
+
+/** 美股／台股共用短回：報價 + 漲跌原因 + 能不能追 */
+const buildTickerSnapReply = async ({ symbol, name, price, changePct, currency, isUS = false }) => {
+  const reason = await buildMoveReason({ symbol, name, changePct, isUS });
   const pct = parseFloat(changePct) || 0;
   const sign = pct >= 0 ? '+' : '';
-  return `${symbol}（${name || symbol}）現報 ${price} ${currency}（${sign}${pct.toFixed(2)}%）。${callByChangePct(pct)}`;
+  return `${symbol}（${name || symbol}）現報 ${price} ${currency}（${sign}${pct.toFixed(2)}%）。${reason}${callByChangePct(pct)}`;
 };
 
 const isTickerOnlyQuery = (query) => {
@@ -586,17 +637,18 @@ ${isHeshun ? '開頭可稱呼「和順老闆，」。嚴禁出現「星森」。
     }
   }
 
-  // 短問代號（美股「EWT?」／台股「2330?」同一套）：先報價＋明確看法，避免沒回覆
+  // 短問代號（美股「EWT?」／台股「2330?」同一套）：報價＋漲跌原因＋能不能追
   if (detectedSymbol && isTickerOnlyQuery(cleanQuery)) {
     if (usQuote) {
       const price = usQuote.regularMarketPrice || 0;
       const changePct = parseFloat(usQuote.regularMarketChangePercent || 0);
-      const text = formatTickerSnapReply({
+      const text = await buildTickerSnapReply({
         symbol: detectedSymbol,
         name: stockName,
         price,
         changePct,
-        currency: detectedSymbol.startsWith('^') ? '點' : '美元'
+        currency: detectedSymbol.startsWith('^') ? '點' : '美元',
+        isUS: true
       });
       saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
       return text;
@@ -605,12 +657,13 @@ ${isHeshun ? '開頭可稱呼「和順老闆，」。嚴禁出現「星森」。
       const price = currentQuote.closePrice || currentQuote.lastPrice || 0;
       const changePct = parseFloat(currentQuote.changePercent || 0);
       if (price > 0) {
-        const text = formatTickerSnapReply({
+        const text = await buildTickerSnapReply({
           symbol: detectedSymbol,
           name: stockName || currentQuote.name,
           price,
           changePct,
-          currency: '元'
+          currency: '元',
+          isUS: false
         });
         saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
         return text;
@@ -839,12 +892,13 @@ ${honorificDirective}
   if (detectedSymbol && usQuote) {
     const price = usQuote.regularMarketPrice || 0;
     if (price > 0) {
-      const text = formatTickerSnapReply({
+      const text = await buildTickerSnapReply({
         symbol: detectedSymbol,
         name: stockName,
         price,
         changePct: usQuote.regularMarketChangePercent,
-        currency: detectedSymbol.startsWith('^') ? '點' : '美元'
+        currency: detectedSymbol.startsWith('^') ? '點' : '美元',
+        isUS: true
       });
       saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
       return text;
@@ -853,12 +907,13 @@ ${honorificDirective}
   if (detectedSymbol && currentQuote) {
     const close = currentQuote.closePrice || currentQuote.lastPrice || 0;
     if (close > 0) {
-      const text = formatTickerSnapReply({
+      const text = await buildTickerSnapReply({
         symbol: detectedSymbol,
         name: stockName || currentQuote.name,
         price: close,
         changePct: currentQuote.changePercent,
-        currency: '元'
+        currency: '元',
+        isUS: false
       });
       saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
       return text;
