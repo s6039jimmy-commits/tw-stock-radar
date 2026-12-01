@@ -24,18 +24,21 @@ function fmtPct(v) {
   return `${n >= 0 ? '+' : ''}${n.toFixed(2)}`;
 }
 
-/** 週五收盤後下一交易日是下週一：禁止講「明天／明日」 */
+/** 週五／颱風假等：明日非交易日時禁止講「明天／明日」 */
 export const getPostSessionLabels = () => {
   const tw = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Taipei' }));
+  const tomorrow = new Date(tw);
+  tomorrow.setDate(tomorrow.getDate() + 1);
   const isFriday = tw.getDay() === 5;
-  if (isFriday) {
+  const tomorrowClosed = !isTradingDay(tomorrow); // 含週末、國定假日、颱風假
+  if (isFriday || tomorrowClosed) {
     return {
-      isFriday: true,
-      observeLabel: '下周觀察',
-      actionLabel: '下周應對',
-      titleSuffix: '盤後整理／下周觀察',
-      nextOpen: '下週一開盤',
-      horizonWord: '下周'
+      isFriday: true, // 沿用「禁明天」語意旗標
+      observeLabel: '下個交易日觀察',
+      actionLabel: '下個交易日應對',
+      titleSuffix: '盤後整理／下個交易日觀察',
+      nextOpen: isFriday ? '下週一開盤' : '下個交易日開盤',
+      horizonWord: isFriday ? '下周' : '下個交易日'
     };
   }
   return {

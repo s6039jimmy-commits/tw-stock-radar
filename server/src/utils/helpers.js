@@ -43,7 +43,9 @@ let holidayNames = new Map([
   ['2026-12-25', '行憲紀念日']
 ]);
 let lastHolidayFetch = 0;
-const HOLIDAY_CACHE_TTL = 24 * 60 * 60 * 1000; // 每天更新一次
+const HOLIDAY_CACHE_TTL = 60 * 60 * 1000; // 臨時颱風假常當日宣布，改每小時可刷新
+// 新聞／臨時公告偵測到的額外休市（如颱風假），不會被 TWSE 年曆整包覆寫掉
+const extraHolidayCache = new Map(); // dateStr -> name
 
 // 美股 (NYSE / NASDAQ) 官方節日休市日曆名稱對照 (2025-2027)
 export const US_HOLIDAY_NAMES = new Map([
@@ -125,10 +127,16 @@ export const getMarketHolidayAlerts = (baseDate = new Date()) => {
   const d = String(twTomorrow.getDate()).padStart(2, '0');
   const twTomorrowStr = `${y}-${m}-${d}`;
   
-  // 檢查明日是否為台股國定假日（排除普通六日）
-  if (holidayCache.has(twTomorrowStr)) {
-    const hName = holidayNames.get(twTomorrowStr) || '國定假日';
-    alerts.push(`🏮 <b>【台股明日休市提醒】</b>：明日 (${m}/${d}) 適逢「${hName}」台股全天休市，各時段戰報暫停，讓您安心休假！`);
+  // 檢查明日是否為台股休市（年曆國定假日 或 臨時颱風假等）
+  const twHolidayName = holidayNames.get(twTomorrowStr) || extraHolidayCache.get(twTomorrowStr);
+  if (holidayCache.has(twTomorrowStr) || extraHolidayCache.has(twTomorrowStr)) {
+    const hName = twHolidayName || '休市';
+    const typhoon = /颱風|停止交易|天然災害/.test(hName);
+    alerts.push(
+      typhoon
+        ? `🌀 <b>【台股明日颱風／臨時休市提醒】</b>：明日 (${m}/${d}) 「${hName}」，台股全天休市，08:40／14:05 戰報暫停。`
+        : `🏮 <b>【台股明日休市提醒】</b>：明日 (${m}/${d}) 適逢「${hName}」台股全天休市，各時段戰報暫停，讓您安心休假！`
+    );
   } else if (twTomorrowDay === 6) {
     alerts.push(`🏖️ <b>【週末休市提醒】</b>：明日進入週末休市，祝週末愉快！下週一開盤 08:40 準時為您恢復追蹤。`);
   }
@@ -162,9 +170,98 @@ export const getMarketHolidayAlerts = (baseDate = new Date()) => {
 };
 
 /**
- * 更新台灣證券交易所 (TWSE) 官方休市日曆
+ * 手動／新聞標記臨時休市日（颱風假等）
+ * @returns {boolean} 是否為新標記
  */
-export const updateHolidaySchedule = async () => {
+export const markExtraHoliday = (dateStr, name = '臨時休市') => {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const existed = extraHolidayCache.has(dateStr) || holidayCache.has(dateStr);
+  extraHolidayCache.set(dateStr, name);
+  holidayNames.set(dateStr, name);
+  holidayCache.add(dateStr);
+  if (!existed) {
+    logger.info('Helpers', `已標記臨時休市 ${dateStr}（${name}）`);
+  }
+  return !existed;
+};
+
+const twDateStr = (date) => {
+  const tw = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Taipei' }));
+  const y = tw.getFullYear();
+  const m = String(tw.getMonth() + 1).padStart(2, '0');
+  const d = String(tw.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+const twTomorrowDateStr = (baseDate = new Date()) => {
+  const tw = new Date(baseDate.toLocaleString('en-US', { timeZone: 'Asia/Taipei' }));
+  tw.setDate(tw.getDate() + 1);
+  const y = tw.getFullYear();
+  const m = String(tw.getMonth() + 1).padStart(2, '0');
+  const d = String(tw.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+/**
+ * 從新聞標題偵測「明日颱風假／停止交易」
+ * @returns {{ dateStr: string, name: string, title: string } | null}
+ */
+export const detectTyphoonHolidayFromNews = async () => {
+  try {
+    const [hRes, tRes] = await Promise.all([
+      fetch('https://news.cnyes.com/api/v3/news/category/headline?limit=20').then((r) => r.json()).catch(() => null),
+      fetch('https://news.cnyes.com/api/v3/news/category/tw_stock?limit=25').then((r) => r.json()).catch(() => null)
+    ]);
+    const items = [...(hRes?.items?.data || []), ...(tRes?.items?.data || [])];
+    const re = /(颱風假|天然災害.*休市|休市一天|停止交易|暫停交易|不开市|不開市|明天休市|明日休市|宣布休市)/;
+    const tomorrowStr = twTomorrowDateStr();
+    const todayStr = twDateStr(new Date());
+
+    for (const item of items) {
+      const title = (item.title || '').trim();
+      if (!title || !re.test(title)) continue;
+
+      // 標題若明確講今天／盤中停止，標今天；否則預設明日（常見「宣布明日颱風假」）
+      let dateStr = tomorrowStr;
+      let name = '颱風／臨時休市';
+      if (/(今日|今天|盤中).*(休市|停止交易|暫停交易)/.test(title) || /(休市|停止交易|暫停交易).*(今日|今天)/.test(title)) {
+        dateStr = todayStr;
+        name = '颱風／臨時休市（今日）';
+      } else if (/(明日|明天)/.test(title)) {
+        dateStr = tomorrowStr;
+        name = '颱風／臨時休市（明日）';
+      }
+
+      return { dateStr, name, title };
+    }
+  } catch (e) {
+    logger.warn('Helpers', '偵測颱風假新聞失敗: ' + e.message);
+  }
+  return null;
+};
+
+/**
+ * 強制刷新休市日曆，並掃描臨時颱風假新聞
+ * @returns {{ typhoon: object|null, newlyMarked: boolean }}
+ */
+export const refreshHolidaysAndTyphoon = async () => {
+  await updateHolidaySchedule(true);
+  const typhoon = await detectTyphoonHolidayFromNews();
+  let newlyMarked = false;
+  if (typhoon) {
+    newlyMarked = markExtraHoliday(typhoon.dateStr, typhoon.name);
+  }
+  return { typhoon, newlyMarked };
+};
+
+/**
+ * 更新台灣證券交易所 (TWSE) 官方休市日曆
+ * @param {boolean} force 略過 TTL 強制更新
+ */
+export const updateHolidaySchedule = async (force = false) => {
+  if (!force && Date.now() - lastHolidayFetch < HOLIDAY_CACHE_TTL && holidayCache.size > 0) {
+    return;
+  }
   try {
     const res = await fetch('https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json');
     if (!res.ok) return;
@@ -177,7 +274,13 @@ export const updateHolidaySchedule = async () => {
         // 排除有寫「開始交易日」或「最後交易日」的正常開盤日
         if (date && !desc.includes('開始交易日') && !desc.includes('最後交易日')) {
           newSet.add(date);
+          if (desc) holidayNames.set(date, desc);
         }
+      }
+      // 保留新聞偵測到的臨時休市，不被年曆整包蓋掉
+      for (const [d, name] of extraHolidayCache.entries()) {
+        newSet.add(d);
+        holidayNames.set(d, name);
       }
       holidayCache = newSet;
       lastHolidayFetch = Date.now();
@@ -204,12 +307,12 @@ export const isTradingDay = (date = new Date()) => {
   const d = String(taiwanTime.getDate()).padStart(2, '0');
   const dateStr = `${year}-${month}-${d}`;
 
-  // 3. 檢查是否在證交所休市名單內
-  if (holidayCache.has(dateStr)) {
+  // 3. 檢查是否在證交所休市名單／臨時颱風假名單內
+  if (holidayCache.has(dateStr) || extraHolidayCache.has(dateStr)) {
     return false;
   }
 
-  // 自動觸發快取更新
+  // 自動觸發快取更新（含較短 TTL，利於吃到臨時休市）
   if (Date.now() - lastHolidayFetch > HOLIDAY_CACHE_TTL) {
     updateHolidaySchedule().catch(() => {});
   }

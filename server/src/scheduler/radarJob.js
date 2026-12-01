@@ -1,6 +1,6 @@
 import cron from 'node-cron';
 import { RADAR_SCAN_INTERVAL_MIN } from '../config/index.js';
-import { isMarketOpen, isTradingDay } from '../utils/helpers.js';
+import { isMarketOpen, isTradingDay, refreshHolidaysAndTyphoon } from '../utils/helpers.js';
 import { scan as scanBlueChip } from '../services/radar/blueChipScanner.js';
 import { scan as scanMomentum } from '../services/radar/momentumScanner.js';
 import { scan as scanCustom } from '../services/radar/customScanner.js';
@@ -9,7 +9,7 @@ import { runPreMarketScan } from '../services/radar/preMarketScanner.js';
 import { runOpenMarketScan } from '../services/radar/openMarketScanner.js';
 import { runPostMarketScan } from '../services/radar/postMarketScanner.js';
 import { runMiddayScan } from '../services/radar/middayScanner.js';
-import { runHolidayReminder } from '../services/radar/holidayReminder.js';
+import { runHolidayReminder, runTyphoonHolidayWatch } from '../services/radar/holidayReminder.js';
 import { getTradeStats, getSetting, setSetting } from '../db/database.js';
 import { sendDailySummary } from '../services/notify/telegram.js';
 import { logger } from '../utils/logger.js';
@@ -31,7 +31,7 @@ export const runCustomScan = async () => {
   }
 };
 
-export { runPreMarketScan, runOpenMarketScan, runMiddayScan, runHolidayReminder };
+export { runPreMarketScan, runOpenMarketScan, runMiddayScan, runHolidayReminder, runTyphoonHolidayWatch };
 
 export const runNightScan = async () => {
   await scanNightSession();
@@ -85,8 +85,20 @@ export const startRadarJobs = () => {
   //   scanNightSession();
   // }, options);
   
+  // 🌀 每小時掃一次：新聞宣布颱風假／臨時休市 → 立刻推播，不必等到 23:00
+  cron.schedule('15 10-22 * * 1-5', async () => {
+    try {
+      await runTyphoonHolidayWatch();
+    } catch (err) {
+      logger.error('Scheduler', '颱風假監看異常', err);
+    }
+  }, options);
+
   // ☀️ 08:40 盤前試撮與開盤預估（一天只發一次）：大白話漲跌預判、外盤 ADR 連動、原因好懂秒懂
   cron.schedule('40 8 * * 1-5', async () => {
+    try {
+      await refreshHolidaysAndTyphoon();
+    } catch (_) { /* ignore */ }
     if (isTradingDay()) {
       const todayDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date());
       const sent = await getSetting(`SENT_PRE_MARKET_${todayDate}`);
@@ -145,6 +157,9 @@ export const startRadarJobs = () => {
 
   // 🎯 14:05 盤後推播：盤後整理／明日觀察（與 08:40 同一套財神熊口徑；連假休市不推播；休市提醒改 23:00）
   cron.schedule('5 14 * * 1-5', async () => {
+    try {
+      await refreshHolidaysAndTyphoon();
+    } catch (_) { /* ignore */ }
     if (isTradingDay()) {
       const todayDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date());
       const sent = await getSetting(`SENT_POST_MARKET_${todayDate}`);
