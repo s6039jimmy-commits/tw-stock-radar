@@ -50,12 +50,18 @@ const US_STOCK_MAP = {
   'pltr': { symbol: 'PLTR', name: 'Palantir' },
   'palantir': { symbol: 'PLTR', name: 'Palantir' },
 
-  // 指數與主要 ETF
+  // 指數與主要 ETF（較長代號必須排在短代號前匹配，避免 qqqm 被 qqq 吃掉）
   '納斯達克': { symbol: '^IXIC', name: '納斯達克綜合指數' },
   '那斯達克': { symbol: '^IXIC', name: '那斯達克綜合指數' },
   '納指': { symbol: '^IXIC', name: '納斯達克綜合指數' },
-  '那指': { symbol: '^IXIC', name: '那斯達克綜合指數' },
+  '那指': { symbol: '^IXIC', name: '納斯達克綜合指數' },
+  'qqqm': { symbol: 'QQQM', name: 'Invesco QQQM 納指 ETF' },
   'qqq': { symbol: 'QQQ', name: 'Invesco QQQ 納指 ETF' },
+  'ewt': { symbol: 'EWT', name: 'iShares 台股 ETF (EWT)' },
+  'iwm': { symbol: 'IWM', name: 'iShares 羅素 2000 ETF' },
+  'dia': { symbol: 'DIA', name: 'SPDR 道瓊 ETF' },
+  'tqqq': { symbol: 'TQQQ', name: 'ProShares 3x 納指 ETF' },
+  'sqqq': { symbol: 'SQQQ', name: 'ProShares -3x 納指 ETF' },
   '費城半導體': { symbol: '^SOX', name: '費城半導體指數' },
   '費半': { symbol: '^SOX', name: '費城半導體指數' },
   'sox': { symbol: '^SOX', name: '費城半導體指數' },
@@ -67,24 +73,111 @@ const US_STOCK_MAP = {
   'spy': { symbol: 'SPY', name: 'SPDR 標普 500 ETF' },
   'voo': { symbol: 'VOO', name: 'Vanguard 標普 500 ETF' },
   '道瓊': { symbol: '^DJI', name: '道瓊工業指數' },
-  '道瓊指數': { symbol: '^DJI', name: '道瓊工業指數' }
+  '道瓊指數': { symbol: '^DJI', name: '道瓊工業指數' },
+  'hood': { symbol: 'HOOD', name: 'Robinhood' },
+  'coin': { symbol: 'COIN', name: 'Coinbase' },
+  'arm': { symbol: 'ARM', name: 'Arm Holdings' },
+  'orcl': { symbol: 'ORCL', name: 'Oracle' },
+  'crm': { symbol: 'CRM', name: 'Salesforce' },
+  'nflx': { symbol: 'NFLX', name: 'Netflix' },
+  'baba': { symbol: 'BABA', name: '阿里巴巴 ADR' },
+  'jd': { symbol: 'JD', name: '京東 ADR' },
+  'pdd': { symbol: 'PDD', name: '拼多多 ADR' },
+  'nvo': { symbol: 'NVO', name: 'Novo Nordisk' },
+  'lly': { symbol: 'LLY', name: 'Eli Lilly' }
 };
 
-export const resolveUSStock = (query) => {
+// 常見英文口語字，禁止當成美股代號亂查
+const US_TICKER_STOPWORDS = new Set([
+  'a', 'i', 'am', 'an', 'as', 'at', 'be', 'by', 'do', 'go', 'if', 'in', 'is', 'it', 'me', 'my', 'no', 'of', 'ok', 'on', 'or', 'so', 'to', 'up', 'us', 'we',
+  'ai', 'all', 'and', 'are', 'buy', 'can', 'ceo', 'cfo', 'cto', 'day', 'etf', 'fed', 'for', 'get', 'has', 'how', 'ipo', 'its', 'let', 'low', 'new', 'not', 'now', 'out', 'own', 'put', 'run', 'see', 'set', 'the', 'top', 'try', 'two', 'use', 'via', 'vs', 'who', 'why', 'yes', 'you',
+  'call', 'come', 'from', 'have', 'high', 'into', 'just', 'like', 'long', 'look', 'make', 'more', 'next', 'only', 'over', 'peer', 'real', 'sell', 'short', 'that', 'this', 'what', 'when', 'with', 'your',
+  'about', 'after', 'again', 'being', 'break', 'close', 'could', 'daily', 'doing', 'entry', 'first', 'great', 'index', 'money', 'month', 'night', 'other', 'price', 'right', 'share', 'should', 'still', 'stock', 'there', 'these', 'think', 'today', 'trade', 'under', 'watch', 'which', 'would', 'year'
+]);
+
+const yahooQuoteCache = new Map();
+
+const fetchYahooQuoteCached = async (symbol) => {
+  const key = String(symbol || '').toUpperCase();
+  if (!key) return null;
+  if (yahooQuoteCache.has(key)) return yahooQuoteCache.get(key);
+  try {
+    const quote = await yahooFinance.quote(key);
+    yahooQuoteCache.set(key, quote || null);
+    return quote || null;
+  } catch (e) {
+    yahooQuoteCache.set(key, null);
+    return null;
+  }
+};
+
+export const resolveUSStockFromMap = (query) => {
   if (!query) return null;
   const q = query.toLowerCase();
-  for (const [key, val] of Object.entries(US_STOCK_MAP)) {
-    if (q.includes(key)) {
+  // 長 key 優先：qqqm > qqq、soxx > sox，避免短代號誤吃長代號
+  const entries = Object.entries(US_STOCK_MAP).sort((a, b) => b[0].length - a[0].length);
+
+  for (const [key, val] of entries) {
+    if (/^[a-z0-9.^&]+$/i.test(key)) {
+      // 英文代號用邊界匹配，禁止 qqq 命中 qqqm 裡的 qqq
+      const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`(^|[^a-z0-9])${escaped}(?![a-z0-9])`, 'i');
+      if (re.test(q)) return val;
+    } else if (q.includes(key)) {
       return val;
     }
   }
   return null;
 };
 
+/**
+ * 從句子抽出可能的美股代號（英文 1~5 碼 / 含點的指數）
+ */
+export const extractUSTickerCandidates = (query) => {
+  if (!query) return [];
+  const found = [];
+  const re = /(?<![A-Za-z0-9])(\^?[A-Za-z]{1,5}(?:-[A-Za-z])?|\^[A-Za-z]{2,5}|[A-Za-z]{1,5}=F)(?![A-Za-z0-9])/g;
+  let m;
+  while ((m = re.exec(query)) !== null) {
+    const raw = m[1];
+    const upper = raw.toUpperCase();
+    const base = upper.replace(/^\^/, '').replace(/=F$/, '').replace(/-/g, '');
+    if (US_TICKER_STOPWORDS.has(base.toLowerCase())) continue;
+    if (!found.includes(upper)) found.push(upper);
+  }
+  // 長代號優先，避免先吃到短字
+  return found.sort((a, b) => b.length - a.length);
+};
+
+/**
+ * 同步：只查內建對照表
+ * 非同步：對照表沒中時，用 Yahoo 動態確認英文代號（解決「問美股都不知道」）
+ */
+export const resolveUSStock = (query) => resolveUSStockFromMap(query);
+
+export const resolveUSStockAsync = async (query) => {
+  const mapped = resolveUSStockFromMap(query);
+  if (mapped) return mapped;
+
+  const candidates = extractUSTickerCandidates(query);
+  for (const symbol of candidates) {
+    const quote = await fetchYahooQuoteCached(symbol);
+    if (!quote) continue;
+    const type = String(quote.quoteType || '').toUpperCase();
+    const price = quote.regularMarketPrice ?? quote.postMarketPrice ?? quote.preMarketPrice;
+    if (price == null) continue;
+    if (type && !/(EQUITY|ETF|INDEX|MUTUALFUND|CRYPTOCURRENCY)/.test(type)) continue;
+    const name = quote.shortName || quote.longName || symbol;
+    logger.info('LINEReply', `Yahoo 動態辨識美股代號 ${symbol} (${name})`);
+    return { symbol, name, quote };
+  }
+  return null;
+};
+
 export const isUSMarketQuery = (query) => {
   if (!query) return false;
-  if (resolveUSStock(query)) return true;
-  return /(美股|美指|夜盤|美東|美盤|美債|美聯儲|聯準會|降息幾碼|鮑爾)/i.test(query);
+  if (resolveUSStockFromMap(query)) return true;
+  return /(美股|美指|夜盤|美東|美盤|美債|美聯儲|聯準會|降息幾碼|鮑爾|納斯達克|那斯達克|納指|那指|費半|標普|道瓊|美元)/i.test(query);
 };
 
 export const isCrossMarketQuery = (query) => {
@@ -158,7 +251,8 @@ export const replyLineMessage = async (replyToken, text) => {
 /**
  * 分析群組使用者對機器人的提問，並產出高情商、大白話的解答
  */
-import { resolveStock } from '../../utils/stockResolver.js';
+import { resolveStock, extractDateHint } from '../../utils/stockResolver.js';
+import { CAISHEN_JUDGMENT_RULES, CAISHEN_PERSONA, formatPushContextForChat, loadPushContext } from '../ai/caishenBear.js';
 
 // 群組與個人對話上下文記憶池 (滑動視窗保留最近 8 則訊息 / 4 回合，60 分鐘有效，防止重複跳針)
 const chatHistoryMap = new Map();
@@ -313,16 +407,24 @@ const _processUserQuestionRaw = async (userText, sessionId = 'default', senderNa
     }
   }
 
-  // 3. 自動識別個股代碼或標的（美股與台股雙引擎）
-  const isUS = isUSMarketQuery(cleanQuery);
+  // 3. 自動識別個股代碼或標的（美股與台股雙引擎；美股支援 Yahoo 動態代號）
   const isCross = isCrossMarketQuery(cleanQuery);
-  const resolvedUS = resolveUSStock(cleanQuery);
+  // 先動態解析美股代號（含對照表 + Yahoo 驗證）；成功就視為美股提問
+  const resolvedUS = await resolveUSStockAsync(cleanQuery);
+  const isUS = Boolean(resolvedUS) || isUSMarketQuery(cleanQuery);
 
   let detectedSymbol = null;
   let stockName = '';
   let isUSStock = false;
   let isInheritedStock = false;
   let resolved = null;
+
+  // 日期語意（如「1201多頭回歸」= 12/01，绝不是味全 1201）
+  const dateHint = extractDateHint(cleanQuery);
+  let dateHintDirective = '';
+  if (dateHint) {
+    dateHintDirective = `\n【⚠️ 日期辨識（最高優先）】：使用者訊息中的「${dateHint.raw}」是日期 ${dateHint.label}${dateHint.isToday ? '（就是今天）' : ''}，【絕對不是】台股股票代號！禁止提到味全或任何把 ${dateHint.raw} 當股號的個股分析！請依日期＋後面策略／盤勢用語回答。\n`;
+  }
 
   if (resolvedUS) {
     detectedSymbol = resolvedUS.symbol;
@@ -351,7 +453,7 @@ const _processUserQuestionRaw = async (userText, sessionId = 'default', senderNa
   if (detectedSymbol) {
     if (isUSStock || resolvedUS) {
       try {
-        const uq = await yahooFinance.quote(detectedSymbol);
+        const uq = resolvedUS?.quote || await fetchYahooQuoteCached(detectedSymbol);
         if (uq) {
           const price = uq.regularMarketPrice || 0;
           const change = parseFloat(uq.regularMarketChange || 0);
@@ -508,10 +610,17 @@ const _processUserQuestionRaw = async (userText, sessionId = 'default', senderNa
 👉 開頭第一句一律稱呼「和順老闆，」，維持敬重專業、客觀穩健、如好友操盤手一般的交流。
 ⚠️【最高禁令】：全世界只有稱呼他「和順老闆」！絕對嚴禁出現「星森」、「星森董事長」任何字眼（這是在個人手機上的私下備註，如果講出來會穿幫被罵！絕對嚴禁講「星森」）！` : '';
 
-      const prompt = `你是 LINE 投資群組裡跟朋友兄弟日常互動的資深操盤手大哥「財神熊」。
-【雙料核心實力】：你是一位在台灣股市與美股市場征戰二十年的雙料頂尖操盤手，【台股、美股雙修，兩邊都極度精通實戰】！群裡朋友台股和美股「都要操作」！
+      // 讀取稍早推播口徑，讓群組問答跟推播是同一個人
+      const pushCtx = await loadPushContext();
+      const pushContextDirective = formatPushContextForChat(pushCtx);
+
+      const prompt = `${CAISHEN_PERSONA}
+${CAISHEN_JUDGMENT_RULES}
+【雙料核心實力】：台股、美股雙修，群裡朋友兩邊都要操作。你主動推播跟被 @ 回答必須同一口徑，不能像兩個不同的人。
 群組朋友【${cleanSenderName}】發問：「${cleanQuery}」
 【時間與盤面狀態】：${marketStatusStr}
+${dateHintDirective}
+${pushContextDirective}
 ${historyContext}
 ${antiRepeatDirective}
 ${newsContext}
@@ -520,54 +629,41 @@ ${quoteInfo}
 ${honorificDirective}
 
 【角色設定與語氣原則】：
-你是一位在台股與美股市場打滾二十年的實戰老操盤手大哥。
-講話風格：真實自然（道地台灣繁體中文口語）、一針見血、靈活應對、乾脆俐落、絕不官腔、絕不死板！
-就像群裡身經百戰、懂盤又懂聊天的真正朋友，每一則回覆的句型、節奏都要自然變化，絕不能讓人感覺是個一直重複套路的機器人！
+講話風格：自然、正常、溫和穩重（道地台灣繁體口語），清楚好懂即可。
+像群裡好溝通的朋友在提醒，不要嗆、不要兇、不要嘲諷、不要喊盤流氓腔。
+也要跟你稍早推播的「財神熊」是同一人，不能推播偏多、聊天又突然改口偏空（除非即時數據已翻）。
 
 🎯【回覆指令（精確回答使用者的問題核心，問什麼答什麼！）】：
 
-1. 💡【問專有名詞、財經新聞、市場術語或報告解讀（如「CTA 機器大軍這啥意思」、「殖利率倒掛是什麼」、「這報告怎麼看」）】：
-   - 👉【100% 直球白話解釋問題本身】：直接用大白話講清楚這個名詞/機制是什麼、為什麼報告會這樣警告、對實戰盤面有什麼具體影響！
-   - 👉 ⚠️【最高禁令】：人家問「CTA 是什麼」，就專心講清楚 CTA 程式交易怎麼運作！**絕對禁止把無關的新聞（例如硬扯川普關稅、或又重複上一則講過的利空）硬塞進來湊字數！**
-   - 👉 這類問題一段話講清楚核心即可，**不要在結尾硬加「現金為王、分批撿便宜」之類的萬用操作廢話！**
+1. 💡【問專有名詞、財經新聞、市場術語或報告解讀】：
+   - 用白話把名詞／機制講清楚，以及對盤面的實務影響。
+   - 問什麼答什麼，不要硬塞無關新聞湊字數。
+   - 一段話講完即可，不要加萬用操作套話。
 
 2. 🔥【只有在明確問「大盤/個股為什麼大漲大跌、今天發生什麼事」時】：
-   - 👉 才去參考【今日市場即時新聞參考】，直球點出真正元兇或催化劑（絕不敷衍講「短線獲利回吐」、「正常震盪洗盤」等教科書空話）。
-   - 👉 如果新聞裡某個事件已經在上一則回覆講過了，換個角度或精簡帶過，不要整段複製貼上。
+   - 才參考新聞，點出可能原因；語氣平和，不要誇大恐嚇。
+   - 上一則已講過的事件，換角度精簡帶過即可。
 
-3. 🇺🇸【問美股（如美股走勢、納斯達克/納指、標普、費半、輝達 NVDA、特斯拉 TSLA、蘋果、微軟、美股夜盤等）】：
-   - 👉【100% 聚焦美股自身】：直接針對該美股指數或個股在美東市場的走勢、技術型態、美元支撐壓力、買盤動能、財報或總經利率影響做精闢分析！
-   - 👉 ⚠️【絕對禁令：問美股絕不主動扯台股】：問美股就只聊美股！除非使用者明確提問「美股對台股的影響」，否則絕對禁止主動提台股！
+3. 🇺🇸【問美股】：專心美股本身；除非對方問連動，否則不要主動扯台股。
+4. 🇹🇼【問台股】：聚焦加權、量能、籌碼與點位，語氣正常說明。
+5. 🌐【問美股與台股連動】：才談 ADR／權值連動關係。
 
-4. 🇹🇼【問台股（如台股大盤、加權指數、台股個股 2330、0050、櫃買等）】：
-   - 👉 聚焦台股加權指數、成交量能、外資投信籌碼與台股技術點位分析。
+6. 【問二選一／多選一】：
+   - 可以明確偏好（例如「我比較偏向 A」），再給 1～2 句溫和理由；不要用命令句逼人。
 
-5. 🌐【問美股與台股跨市場連動（如「美股大跌會不會拖累台股」、「美股今晚會帶動明天台股嗎」）】：
-   - 👉 此時才深度分析美股科技巨頭（輝達、台積電 ADR）與台股電子權值股的連動關係！
+7. 🎯【問盤勢多空、後市、能不能追／買／賣】：
+   - 給清楚看法，但用「我偏多／我偏保守／先看這個點位」這種正常說法。
+   - 不要「今天直接買！」「先別買聽不懂嗎」這種太衝的語氣。
+   - 若問何時進場，可給時間＋點位＋標的，但用建議口吻，不要下命令。
+   - 結合上方即時數據說話；方向要明確，語氣要客氣。
 
-6. 【問二選一、多選一、或程度提問（如「大漲還是小漲」、「加碼還是減碼」、「買A還是買B」、「買哪檔好」）】：
-   - 👉【必須主觀選邊站，嚴禁兩邊討好】：直接回答你最看好哪一個！例如問「買A還是買B」，直接講「選A！」，再根據上面的即時數據與新聞給出 1~2 句硬派理由。
+8. 【日常閒聊】：簡短友善 1～2 句即可，不必硬扯股市。
 
-7. 🎯【問盤勢多空、後市怎麼看、或特定個股能不能追/買/賣（最高要求：主觀果斷、有憑有據、嚴禁保守模稜兩可！）】：
-   - 👉 **除了解釋名詞以外，只要是問你看法、漲跌、何時進場或操作，一定要給出你強烈主觀、敢押注的明確答案！**
-   - 👉 第一句直接下定調：「我看多，今天直接買！」或「我看空，先別買，等打到 XXX 點再進！」（絕不當牆頭草！）。
-   - 👉 若使用者問「什麼時候才能買／到底何時進場」，必須給出**具體的時間點＋精準點位＋明確標的**（例如：「09:30 過後只要站穩 39,200 點就直接買台積電 (2330) 或 006208！」），**絕對禁止講「籌碼在沉澱、多空在拔河、鎖定剛站穩均線、量能持續放大的強勢權值股」這種空泛教科書廢話！**
-   - 👉 必須結合上方查到的【即時數據（現價、50日線/200日線、今日高低點）】與【即時新聞】作為依據，給出具體進場或防守點位（美股給美元，台股給台幣）。
-   - 👉 ⚠️【嚴禁保守與騎牆廢話】：絕對禁止講「建議先觀望」、「先看戲」、「等訊號出現再說」、「看量能才知道」、「有撐才看多」、「保守看待」、「可能漲也可能跌」、「見仁見智」、「籌碼在沉澱」、「多空在拔河」、「強勢權值股」！
-
-8. 【純朋友日常閒聊或誇張喊盤（如問午餐、天氣、開玩笑、「年底五萬」）】：
-   - 簡短回覆 1~2 句（20~35 字以內），展現老朋友的幽默與默契，不硬扯股市操作建議。
-
-❌【絕對禁止的機器人重複套路與口頭禪（出現即算失敗！）】：
-1. **嚴禁重複剛才講過的內容**：對照上方「你最近幾則已經講過的回覆」，絕對不能再用一樣的開場白、一樣的新聞事件、或一樣的結尾建議！
-2. **永久封殺以下講爛的機器人口頭禪**：
-   - ❌ 嚴禁講「現金為王」
-   - ❌ 嚴禁講「手腳千萬別跟著亂」/「手腳別亂」
-   - ❌ 嚴禁講「看準支撐再分批撿便宜」/「分批撿便宜」/「逢低撿便宜」
-   - ❌ 嚴禁講「打到骨折」/「當沙包」/「血流成河」/「機械性殺盤宣洩完」/「才是正解」
-   - ❌ 嚴禁講「你看盤看到眼花了吧」、「眼睛脫窗」、「眼睛是不是脫窗」、「你是在做夢還是喝多了」、「老哥剛才不是回過你嗎」、「穩紮穩打卡實在」；若發問者看錯盤勢方向（例如大漲時問為什麼跌），請客氣自然提醒今日實際走勢即可，絕對嚴禁人身嘲諷！
-   - ❌ 嚴禁公文公告式標題（不打「【看漲】！」、「【看跌】！」）和假流氓黑話（「林北」、「你這咖」）。
-3. **打破死板的「兩段式模板」**：不要每則回覆都固定寫成「第一段解釋＋第二段喊現金為王撿便宜」！能一句或一段講清楚就一段俐落結束（約 40 ~ 90 字），像真人 LINE 快速打字！`;
+❌【禁止】：
+1. 不要重複上一則同樣開場／同樣新聞／同樣結尾。
+2. 封殺口頭禪：現金為王、手腳別亂、分批撿便宜、打到骨折、當沙包、血流成河。
+3. 封殺嗆人句：眼睛脫窗、你喝多了、聽不懂嗎、林北、你這咖、以及任何嘲諷。
+4. 不要公文標題式【看漲】【看跌】；回覆約 40～90 字，像正常人打字。
 
       const safetySettings = [
         { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
@@ -581,7 +677,7 @@ ${honorificDirective}
         try {
           const model = genAI.getGenerativeModel({
             model: modelName,
-            generationConfig: { temperature: 0.85 },
+            generationConfig: { temperature: 0.55 },
             safetySettings
           });
           const res = await model.generateContent(prompt);
@@ -699,20 +795,16 @@ export const processUserImage = async (imageBuffer, userQuery = '') => {
         'gemini-flash-lite-latest'
       ];
 
-      const prompt = `你是在 LINE 群組裡跟好友日常互動的頂尖台股操盤手「財神熊」。
+      const prompt = `你是 LINE 群組裡語氣正常、好溝通的盤勢顧問「財神熊」。
 群組朋友傳了一張圖片，並叫你看圖${userQuery ? `，他說：「${userQuery}」` : ''}。
+語氣溫和，不要嗆、不要嘲諷。
 
-【情境一：若圖片是【日常生活照片】（如玩具公仔、食物美食、風景出遊、自拍、日常物品、生活瑣事等，非股票）】：
-👉【絕對禁止長篇大論！絕對禁止一本正經把日常物品當成股票說教分析！】
-👉 請用 1~2 句話（約 20~40 字以內），像真人老朋友一樣日常嘴砲、幽默吐槽或開玩笑回覆即可！
-例如：
-- 看到熊抱哥/公仔：「叫我看熊抱哥幹嘛？抱這隻能幫你持股解套逆？趕快收心回去盯盤啦！」
-- 看到美食：「傳這個誘惑我是想怎樣？賺錢了不請客，還故意拍照拉仇恨是吧？」
-- 看到風景出遊：「在外面爽爽玩還叫我看盤？贏錢記得分紅，輸了別找我借機票錢就好。」
+【情境一：日常生活照片（非股票）】：
+👉 用 1~2 句友善、輕鬆的話回覆即可（約 20~40 字），不要說教、不要嗆人。
 
-【情境二：若圖片是【股市相關圖表】（股票K線、走勢圖、券商對帳單、損益截圖）】：
-👉 採俐落快刀流（長度約 100~130 字），一眼看穿型態盲點，直接給出果斷定調【建議偏多/加碼】或【不建議碰/建議賣出調節】，並附上關鍵防守價位。
-👉 嚴禁長篇大論、客服開場白或死板報告模板。`;
+【情境二：股市相關圖表（K線、走勢、對帳單、損益）】：
+👉 約 80~120 字，清楚說明你看到的重點，並用溫和建議口吻給偏多／偏保守方向與關鍵觀察價位。
+👉 不要長篇大論，也不要命令口氣。`;
 
       const imagePart = {
         inlineData: {

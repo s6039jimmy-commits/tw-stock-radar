@@ -58,6 +58,57 @@ export const initStockList = async () => {
   }
 };
 
+const pad2 = (n) => String(n).padStart(2, '0');
+
+const getTaiwanDateParts = (offsetDays = 0) => {
+  const tw = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Taipei' }));
+  tw.setDate(tw.getDate() + offsetDays);
+  return {
+    yyyy: String(tw.getFullYear()),
+    mmdd: `${pad2(tw.getMonth() + 1)}${pad2(tw.getDate())}`,
+    yyyymmdd: `${tw.getFullYear()}${pad2(tw.getMonth() + 1)}${pad2(tw.getDate())}`
+  };
+};
+
+const isValidMonthDay = (code) => {
+  if (!/^\d{4}$/.test(code)) return false;
+  const mm = parseInt(code.slice(0, 2), 10);
+  const dd = parseInt(code.slice(2, 4), 10);
+  if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return false;
+  // 粗略擋非法日（2/30、4/31）
+  const daysInMonth = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return dd <= daysInMonth[mm - 1];
+};
+
+/**
+ * 判斷 4 碼數字是否更像「日期 / 點位 / 年份」，而不是個股代號
+ * 例：今天 12/01 說「1201多頭回歸」→ 應視為日期，不是味全 (1201)
+ */
+export const isLikelyNonStockNumber = (code, queryText = '') => {
+  const clean = String(queryText || '');
+
+  // 明確個股語境：允許把同形數字當代號（「1201怎麼看」「味全1201」）
+  const hasExplicitStockIntent = /(股價|報價|這[檔支隻]|那[檔支隻]|停損|停利|加碼|減碼|進場|出場|買進|賣出|持股|K線|均線|支撐|壓力|怎麼看|能不能[買追賣]|要不要[買追賣]|技術面|基本面|籌碼)/i.test(clean)
+    || Array.from(stockNameMap.keys()).some((name) => name.length >= 2 && clean.includes(name));
+
+  if (hasExplicitStockIntent) return false;
+
+  // 年份（2024~2099）
+  if (/^20[2-9]\d$/.test(code)) return true;
+
+  // 4 碼合法 MMDD：沒有明確個股語境時，一律先當日期（1201 = 12/01，不是味全）
+  if (isValidMonthDay(code)) {
+    return true;
+  }
+
+  // 常見指數／點位口語，且沒有個股意圖時不硬當代號
+  if (/^(1[0-9]{3}|2[0-9]{3}|3[0-5]\d{2})$/.test(code) && /(點|關卡|大盤|加權|守|破|站上|失守)/.test(clean)) {
+    return true;
+  }
+
+  return false;
+};
+
 /**
  * 從使用者文字中自動解析出股票代碼與名稱
  */
@@ -68,13 +119,16 @@ export const resolveStock = async (queryText) => {
 
   const clean = queryText.replace(/@\S+/g, '').trim();
 
-  // 1. 純數字代碼匹配：必須真正存在於台股官方清單中 (例如 2330, 6949, 0056)，嚴防把日期(1124)、點位(2000)、年份(2026)等誤判為個股代號！
+  // 1. 純數字代碼匹配：必須真正存在於台股官方清單中 (例如 2330, 6949, 0056)，嚴防把日期(1201/1124)、點位(2000)、年份(2026)等誤判為個股代號！
   const matches = clean.match(/\d{4,6}/g);
   if (matches) {
     for (const code of matches) {
-      if (stockCodeMap.has(code)) {
-        return { symbol: code, name: stockCodeMap.get(code) };
+      if (!stockCodeMap.has(code)) continue;
+      if (isLikelyNonStockNumber(code, clean)) {
+        logger.info('StockResolver', `略過疑似非代號數字 ${code}（日期/點位/年份），原文：「${clean}」`);
+        continue;
       }
+      return { symbol: code, name: stockCodeMap.get(code) };
     }
   }
 
@@ -87,5 +141,25 @@ export const resolveStock = async (queryText) => {
     }
   }
 
+  return null;
+};
+
+/**
+ * 從提問文字抓出「MMDD 日期」語意，供對話 prompt 明確告知模型：這是日期不是股號
+ * 例：「1201多頭回歸」→ { raw: '1201', label: '12/01' }
+ */
+export const extractDateHint = (queryText) => {
+  const clean = String(queryText || '').replace(/@\S+/g, '').trim();
+  const matches = clean.match(/\d{4}/g) || [];
+  for (const code of matches) {
+    if (!isValidMonthDay(code)) continue;
+    // 若同時有明確個股意圖（如「1201怎麼看」），就不當日期提示
+    if (!isLikelyNonStockNumber(code, clean)) continue;
+    return {
+      raw: code,
+      label: `${code.slice(0, 2)}/${code.slice(2, 4)}`,
+      isToday: code === getTaiwanDateParts(0).mmdd
+    };
+  }
   return null;
 };
