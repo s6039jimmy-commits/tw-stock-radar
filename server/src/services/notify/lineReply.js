@@ -326,48 +326,235 @@ const ETF_MOVE_HINTS = {
   VOO: '跟標普 500 連動',
   IWM: '跟美股小型股連動',
   SOXX: '跟美股半導體族群連動',
+  SMH: '跟美股半導體族群連動',
   TSM: '台積電 ADR，常跟費半／台股權值氣氛連動',
-  NVDA: '輝達本身與 AI／半導體情緒連動很重'
+  NVDA: '輝達本身與 AI／半導體情緒連動很重',
+  AMD: '超微多半跟 AI／半導體情緒連動',
+  AVGO: '博通多半跟 AI／半導體供應鏈連動',
+  '0050': '追蹤台股大型權值，常跟台積電／加權連動',
+  '006208': '追蹤台股大型權值，常跟台積電／加權連動',
+  '0056': '高股息選股，常跟金融／傳產息收股氣氛連動'
 };
 
-const withTimeout = (promise, ms = 2500) =>
+const STOCK_ALIASES = {
+  '2330': ['台積電', 'TSMC'],
+  '2317': ['鴻海', '富士康'],
+  '2454': ['聯發科'],
+  '2303': ['聯電'],
+  '2382': ['廣達'],
+  '3711': ['日月光'],
+  '6669': ['緯穎'],
+  '3034': ['聯詠'],
+  '2308': ['台達電'],
+  '2881': ['富邦金'],
+  '2882': ['國泰金'],
+  '2891': ['中信金'],
+  TSM: ['台積電', 'TSMC'],
+  NVDA: ['輝達', 'NVIDIA'],
+  AAPL: ['蘋果', 'Apple'],
+  TSLA: ['特斯拉', 'Tesla'],
+  AMD: ['超微'],
+  AVGO: ['博通'],
+  META: ['Meta', '臉書'],
+  GOOGL: ['谷歌', 'Google', 'Alphabet'],
+  AMZN: ['亞馬遜', 'Amazon'],
+  QQQM: ['納指', '那斯達克', 'QQQ'],
+  QQQ: ['納指', '那斯達克'],
+  EWT: ['台股', '台灣', '加權'],
+  SOXX: ['費半', '半導體'],
+  SPY: ['標普', 'S&P']
+};
+
+const withTimeout = (promise, ms = 2800) =>
   Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), ms))]);
 
-/** 抓一句漲跌原因（新聞優先，沒有再用 ETF／結構提示） */
-const buildMoveReason = async ({ symbol, name, changePct, isUS = false }) => {
+const cleanNewsTitle = (raw = '') => {
+  let t = String(raw).replace(/\s+/g, ' ').trim();
+  t = t.replace(/\s*[-|｜]\s*[^-|｜]{2,20}$/, '').trim(); // 去掉「 - 來源」
+  t = t.replace(/^(【[^】]+】)+/, '').trim();
+  return t;
+};
+
+const nameTokensForMatch = (symbol, name) => {
+  const sym = String(symbol || '').toUpperCase().replace(/^\^/, '');
+  const tokens = new Set([sym]);
+  const aliases = STOCK_ALIASES[sym] || [];
+  aliases.forEach((a) => tokens.add(String(a).toUpperCase()));
+  const rawName = String(name || '')
+    .replace(/\(.*?\)/g, ' ')
+    .replace(/ADR|ETF|Inc\.?|Corp\.?|株式会社/gi, ' ')
+    .trim();
+  if (rawName) {
+    tokens.add(rawName.toUpperCase());
+    // 中文名常見前 2~4 字也當關鍵
+    const zh = rawName.match(/[\u4e00-\u9fff]{2,6}/g) || [];
+    zh.forEach((z) => tokens.add(z.toUpperCase()));
+  }
+  return [...tokens].filter((t) => t && t.length >= 2);
+};
+
+/** 新聞相關性評分：寧可不用，也不亂抓無關標題 */
+const scoreNewsForMove = (item, { symbol, name, changePct }) => {
+  const title = cleanNewsTitle(item?.title || item?.summary || '');
+  if (!title || title.length < 6) return { score: -99, title: '' };
+  if (/鏈文|加密貨幣|虛擬貨幣|比特幣|BTC|以太坊/.test(title)) return { score: -99, title };
+
+  const text = `${title} ${item?.summary || ''}`.toUpperCase();
+  const tokens = nameTokensForMatch(symbol, name);
+  const hitToken = tokens.some((t) => text.includes(t));
+  const pct = parseFloat(changePct) || 0;
+  const up = pct >= 0;
+
+  let score = 0;
+  if (hitToken) score += 6;
+  else score -= 4; // 沒點名個股／別名，先扣
+  if (item?.titleWithKwd) score += 2;
+  if (/台股新聞|美股雷達|財經/.test(item?.categoryName || '')) score += 1;
+
+  // 時間：越新越好（ISO 或 unix）
+  let publishedMs = 0;
+  if (item?.publishedAt) {
+    publishedMs = typeof item.publishedAt === 'number'
+      ? (item.publishedAt < 1e12 ? item.publishedAt * 1000 : item.publishedAt)
+      : Date.parse(item.publishedAt) || 0;
+  } else if (item?.pubDate) {
+    publishedMs = Date.parse(item.pubDate) || 0;
+  }
+  if (publishedMs) {
+    const ageH = (Date.now() - publishedMs) / 3600000;
+    if (ageH <= 12) score += 3;
+    else if (ageH <= 36) score += 2;
+    else if (ageH <= 72) score += 1;
+    else if (ageH > 24 * 14) score -= 3; // 太舊當歷史稿
+    else score -= 2;
+  }
+
+  const bullish = /(漲|上攻|亮燈|利多|創高|強勢|大漲|狂飆|急彈|噴出|看好|超預期|調升|重返|收高)/.test(title);
+  const bearish = /(跌|重挫|利空|殺盤|破底|疲弱|大跌|暴跌|下修|調降|警戒|暫停|罰|衰退|收黑)/.test(title);
+  if (up && bullish) score += 2;
+  if (!up && bearish) score += 2;
+  if (up && bearish && !bullish) score -= 2;
+  if (!up && bullish && !bearish) score -= 2;
+
+  // 明顯是別檔／空泛盤勢、又沒點名本標的 → 再扣
+  if (!hitToken && /(加權|台股收|美股收|三大法人|盤中速報|今日焦點)/.test(title)) score -= 2;
+
+  return { score, title };
+};
+
+const pickBestMoveNews = (list, ctx) => {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  let best = null;
+  for (const item of list) {
+    const scored = scoreNewsForMove(item, ctx);
+    if (!best || scored.score > best.score) best = scored;
+  }
+  // 門檻：至少要有一定相關，避免「大概和無關標題有關」
+  if (!best || best.score < 4) return null;
+  let t = best.title;
+  if (t.length > 36) t = `${t.slice(0, 36)}…`;
+  return t;
+};
+
+const structuralMoveReason = ({ changePct, high, low, price }) => {
+  const pct = parseFloat(changePct) || 0;
+  const abs = Math.abs(pct);
+  const up = pct >= 0;
+  const p = parseFloat(price);
+  const hi = parseFloat(high);
+  const lo = parseFloat(low);
+  let rangeBit = '';
+  if (Number.isFinite(p) && Number.isFinite(hi) && Number.isFinite(lo) && hi > lo) {
+    const nearHigh = (hi - p) / (hi - lo) <= 0.2;
+    const nearLow = (p - lo) / (hi - lo) <= 0.2;
+    if (up && nearHigh) rangeBit = '靠近今日高點，';
+    else if (!up && nearLow) rangeBit = '靠近今日低點，';
+    else if (up && nearLow) rangeBit = '從低檔拉回，';
+    else if (!up && nearHigh) rangeBit = '高檔回落，';
+  }
+
+  if (abs >= 3) {
+    return up
+      ? `${rangeBit}短線波動偏大（+${abs.toFixed(2)}%），買盤火力明顯，先確認量能能不能續住。`
+      : `${rangeBit}短線波動偏大（${pct.toFixed(2)}%），賣壓不輕，先看有沒有止穩量。`;
+  }
+  if (abs >= 1) {
+    return up
+      ? `${rangeBit}個股動能偏強，比較像跟著資金／族群一起走，不是純噪音。`
+      : `${rangeBit}個股動能偏弱，比較像資金撤退或族群轉弱，先看半小時結構。`;
+  }
+  if (abs >= 0.3) {
+    return up
+      ? `${rangeBit}小幅偏多，偏「跟盤／微幅資金移動」，暫時看不到很強的單一催化。`
+      : `${rangeBit}小幅偏弱，偏「跟盤消化」，暫時看不到很強的單一利空標題。`;
+  }
+  return '幾乎平盤整理，消息面沒有很明確的單日催化，先看量價選邊。';
+};
+
+/** 抓一句漲跌原因：相關新聞優先，ETF／結構次之；無關標題寧可不引用 */
+const buildMoveReason = async ({ symbol, name, changePct, isUS = false, high, low, price }) => {
   const pct = parseFloat(changePct) || 0;
   const up = pct >= 0;
   const sym = String(symbol || '').toUpperCase().replace(/^\^/, '');
+  const shortName = String(name || '').replace(/\(.*?\)/g, '').trim();
+  const ctx = { symbol: sym, name: shortName || name, changePct: pct };
 
-  let title = '';
+  let bestTitle = null;
   try {
-    const newsPromise = isUS || /^[A-Z]/.test(sym)
-      ? fetchNewsForStock(sym, name || sym)
-      : fetchNewsByTicker(sym, 3);
-    const news = await withTimeout(newsPromise, 2500);
-    title = (news?.[0]?.title || '').replace(/\s+/g, ' ').trim();
-    if (title.length > 42) title = `${title.slice(0, 42)}…`;
+    const tasks = [];
+    const aliases = STOCK_ALIASES[sym] || [];
+    const alias0 = aliases[0] || '';
+    // 組合查詢比單查代號準（鉅亨 search 對純 2330 常飄題）
+    const combo = [sym, shortName || alias0].filter(Boolean).join(' ').trim();
+
+    if (isUS || /^[A-Z]/.test(sym)) {
+      tasks.push(withTimeout(fetchNewsForStock(sym, shortName || sym), 2800));
+      tasks.push(withTimeout(fetchNewsByTicker(combo || sym, 8), 2800));
+      if (shortName && shortName !== sym) {
+        tasks.push(withTimeout(fetchNewsByTicker(shortName, 5), 2800));
+      }
+    } else {
+      tasks.push(withTimeout(fetchNewsByTicker(combo || sym, 8), 2800));
+      if (shortName) tasks.push(withTimeout(fetchNewsByTicker(shortName, 5), 2800));
+      else if (alias0) tasks.push(withTimeout(fetchNewsByTicker(`${sym} ${alias0}`, 5), 2800));
+    }
+    const batches = await Promise.all(tasks);
+    const merged = [];
+    const seen = new Set();
+    for (const arr of batches) {
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr) {
+        const key = cleanNewsTitle(item?.title || '');
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        merged.push(item);
+      }
+    }
+    bestTitle = pickBestMoveNews(merged, ctx);
   } catch (e) {
     // ignore
   }
 
-  if (title) {
+  if (bestTitle) {
     return up
-      ? `這一波偏漲，主因大概和「${title}」有關。`
-      : `這一波偏跌，主因大概和「${title}」有關。`;
+      ? `偏漲，較貼近的消息是「${bestTitle}」。`
+      : `偏跌，較貼近的消息是「${bestTitle}」。`;
   }
 
   const hint = ETF_MOVE_HINTS[sym];
   if (hint) {
-    return up ? `${hint}，這一輪跟著走強。` : `${hint}，這一輪跟著回檔。`;
+    const struct = Math.abs(pct) >= 0.3
+      ? (up ? '這一輪跟著走強。' : '這一輪跟著回檔。')
+      : '今天波幅不大，先當連動觀察。';
+    return `${hint}；${struct}`;
   }
 
-  return up ? '短線買盤偏熱，先看量價能不能續住。' : '短線賣壓較重，先看有沒有止穩。';
+  return structuralMoveReason({ changePct: pct, high, low, price });
 };
 
 /** 美股／台股共用短回：報價 + 漲跌原因 + 能不能追 */
-const buildTickerSnapReply = async ({ symbol, name, price, changePct, currency, isUS = false }) => {
-  const reason = await buildMoveReason({ symbol, name, changePct, isUS });
+const buildTickerSnapReply = async ({ symbol, name, price, changePct, currency, isUS = false, high, low }) => {
+  const reason = await buildMoveReason({ symbol, name, changePct, isUS, high, low, price });
   const pct = parseFloat(changePct) || 0;
   const sign = pct >= 0 ? '+' : '';
   return `${symbol}（${name || symbol}）現報 ${price} ${currency}（${sign}${pct.toFixed(2)}%）。${reason}${callByChangePct(pct)}`;
@@ -648,7 +835,9 @@ ${isHeshun ? '開頭可稱呼「和順老闆，」。嚴禁出現「星森」。
         price,
         changePct,
         currency: detectedSymbol.startsWith('^') ? '點' : '美元',
-        isUS: true
+        isUS: true,
+        high: usQuote.regularMarketDayHigh,
+        low: usQuote.regularMarketDayLow
       });
       saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
       return text;
@@ -663,7 +852,9 @@ ${isHeshun ? '開頭可稱呼「和順老闆，」。嚴禁出現「星森」。
           price,
           changePct,
           currency: '元',
-          isUS: false
+          isUS: false,
+          high: currentQuote.highPrice,
+          low: currentQuote.lowPrice
         });
         saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
         return text;

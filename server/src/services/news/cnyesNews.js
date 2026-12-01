@@ -1,16 +1,44 @@
 import { logger } from '../../utils/logger.js';
 
+const stripMarks = (s = '') => String(s).replace(/<\/?mark>/gi, '').replace(/\s+/g, ' ').trim();
+
+/**
+ * 個股新聞（鉅亨 media search；舊 /api/v3/news/keyword 已 404）
+ * @param {string} ticker 代號或關鍵字（可「2330 台積電」）
+ */
 export const fetchNewsByTicker = async (ticker, limit = 5) => {
   try {
-    const res = await fetch(`https://news.cnyes.com/api/v3/news/keyword?q=${ticker}&limit=${limit}`);
+    const q = encodeURIComponent(String(ticker || '').trim());
+    if (!q) return [];
+    const res = await fetch(`https://api.cnyes.com/media/api/v1/search?q=${q}`, {
+      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' }
+    });
     if (!res.ok) return [];
     const data = await res.json();
-    return (data.items?.data || []).map(item => ({
-      title: item.title,
-      summary: item.summary,
-      url: `https://news.cnyes.com/news/id/${item.newsId}`,
-      publishedAt: new Date(item.publishAt * 1000).toISOString()
+    const rows = (data.items?.data || []).map((item) => ({
+      title: stripMarks(item.title || ''),
+      summary: stripMarks(item.content || item.summary || '').slice(0, 160),
+      url: item.newsId ? `https://news.cnyes.com/news/id/${item.newsId}` : '',
+      publishedAt: item.publishAt
+        ? new Date((item.publishAt < 1e12 ? item.publishAt * 1000 : item.publishAt)).toISOString()
+        : null,
+      titleWithKwd: item.titleWithKwd || 0,
+      categoryName: item.categoryName || ''
     }));
+
+    // 標題有命中關鍵字、台股新聞優先；鏈文／無關類降權
+    rows.sort((a, b) => {
+      const aCat = /台股|美股|財經|新聞/.test(a.categoryName) ? 1 : 0;
+      const bCat = /台股|美股|財經|新聞/.test(b.categoryName) ? 1 : 0;
+      const aChain = /鏈文|加密|虛擬貨幣/.test(`${a.categoryName}${a.title}`) ? 1 : 0;
+      const bChain = /鏈文|加密|虛擬貨幣/.test(`${b.categoryName}${b.title}`) ? 1 : 0;
+      if (aChain !== bChain) return aChain - bChain;
+      if ((b.titleWithKwd || 0) !== (a.titleWithKwd || 0)) return (b.titleWithKwd || 0) - (a.titleWithKwd || 0);
+      if (bCat !== aCat) return bCat - aCat;
+      return (Date.parse(b.publishedAt || 0) || 0) - (Date.parse(a.publishedAt || 0) || 0);
+    });
+
+    return rows.filter((r) => r.title).slice(0, limit);
   } catch (error) {
     logger.error('Cnyes News', `取得個股新聞失敗 ${ticker}`, error);
     return [];
