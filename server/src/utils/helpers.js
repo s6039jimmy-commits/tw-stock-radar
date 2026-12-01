@@ -263,28 +263,29 @@ export const updateHolidaySchedule = async (force = false) => {
     return;
   }
   try {
+    // TWSE 預設常只回「最新已公告年度」（目前可能是 2027），不可整包覆寫掉本機 2026 seed
     const res = await fetch('https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json');
     if (!res.ok) return;
     const data = await res.json();
     if (data.stat === 'ok' && Array.isArray(data.data)) {
-      const newSet = new Set();
+      let added = 0;
       for (const row of data.data) {
         const date = row[0]?.trim();
         const desc = row[1] || '';
         // 排除有寫「開始交易日」或「最後交易日」的正常開盤日
         if (date && !desc.includes('開始交易日') && !desc.includes('最後交易日')) {
-          newSet.add(date);
+          if (!holidayCache.has(date)) added += 1;
+          holidayCache.add(date);
           if (desc) holidayNames.set(date, desc);
         }
       }
-      // 保留新聞偵測到的臨時休市，不被年曆整包蓋掉
+      // 保留新聞偵測到的臨時休市
       for (const [d, name] of extraHolidayCache.entries()) {
-        newSet.add(d);
+        holidayCache.add(d);
         holidayNames.set(d, name);
       }
-      holidayCache = newSet;
       lastHolidayFetch = Date.now();
-      logger.info('Helpers', `已成功載入台股休市日曆，共 ${holidayCache.size} 個國定假日與休市日`);
+      logger.info('Helpers', `台股休市日曆已合併更新（新增 ${added}），目前共 ${holidayCache.size} 日`);
     }
   } catch (e) {
     logger.warn('Helpers', '載入台股休市日曆失敗: ' + e.message);
