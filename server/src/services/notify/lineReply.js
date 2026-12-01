@@ -272,6 +272,36 @@ export const isExplicitStockFollowUp = (query) => {
   return pronounRegex.test(q) || followUpActionRegex.test(q);
 };
 
+/**
+ * 自行判斷：這句是不是在開玩笑／嘴砲／借錢貸款胡扯
+ * 這類訊息絕對不要認真給股市分析或理財說教
+ */
+export const isCasualBanter = (query) => {
+  if (!query) return false;
+  const q = String(query).trim();
+
+  // 明確認真問股，即使句子裡有「買」也不當玩笑
+  const seriousStock = /(怎麼看|能不能[追買賣]|要不要[追買賣]|停損|停利|加碼|減碼|進場|出場|支撐|壓力|開盤|收盤|大盤|費半|納指|那指|標普|多頭|空頭|試撮|期貨|K線|走勢|漲跌)/i.test(q)
+    && !/(借錢|借我|貸款|嘴砲|開玩笑|唬爛|哈哈|請吃飯|請客)/.test(q);
+  if (seriousStock) return false;
+
+  return /(借錢|借我|欠我|跟你借|周转|週轉|貸款|房貸|信貸|車貸|房子貸款|繳貸款|幫我付|贊助我|請我吃|請吃飯|請客|請我喝|分紅給我|嘴砲|開玩笑|唬爛|亂講|哈哈+|呵+|嘿嘿|笑死|幹嘛啦|唬我|逗你|年度獎金先借|年底五萬|中樂透|發財夢|娶老婆|結婚要請|生小孩借錢)/i.test(q);
+};
+
+const casualBanterFallback = (query, senderName = '') => {
+  const honor = /和順|星森/i.test(senderName) ? '和順老闆，' : '';
+  if (/借錢|借我|欠我|跟你借|周转|週轉|贊助|幫我付/i.test(query)) {
+    return `${honor}哈哈先別，我這也是紙上富貴，真要借錢我只能請你喝珍奶精神支持。`;
+  }
+  if (/貸款|房貸|信貸|車貸|房子貸款|繳貸款/i.test(query)) {
+    return `${honor}貸款這題我不敢亂認真算給你，當嘴砲聊就好，真要辦還是問銀行比較準。`;
+  }
+  if (/請吃飯|請客|請我喝|分紅/i.test(query)) {
+    return `${honor}可以啊，等你先賺到再回來兌現，我這先記小本本。`;
+  }
+  return `${honor}知道你在玩啦，我就不一本正經回答了。有正事再叫我。`;
+};
+
 export const getConversationHistory = (sessionId) => {
   if (!sessionId) return [];
   const history = chatHistoryMap.get(sessionId) || [];
@@ -379,6 +409,48 @@ const _processUserQuestionRaw = async (userText, sessionId = 'default', senderNa
   }
   if (!cleanQuery) {
     return '老闆您好！有什麼股市問題想問我嗎？例如：\n• @我 2330 怎麼看？\n• @我 大盤今天還能追嗎？\n• @我 006208 能加碼嗎？';
+  }
+
+  // 1.5 玩笑／嘴砲／借錢貸款：不要認真給股市分析（使用者明確要求自行判斷）
+  const casualBanter = isCasualBanter(cleanQuery);
+  if (casualBanter && process.env.GEMINI_API_KEY) {
+    try {
+      const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+      const isHeshun = /和順|星森/i.test(senderName) || /和順/.test(cleanQuery);
+      const prompt = `${CAISHEN_PERSONA}
+群組朋友【${cleanSenderName}】在開玩笑／嘴砲：「${cleanQuery}」
+
+【最高優先】這不是認真問股、也不是要你做貸款／借錢規劃。
+請用 1～2 句（約 15～40 字）輕鬆、正常、不嗆人地回；可以微笑帶過，絕對不要分析大盤、個股、進場點，也不要說教理財。
+${isHeshun ? '開頭可稱呼「和順老闆，」。嚴禁出現「星森」。' : ''}`;
+      const models = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.1-flash-lite'];
+      for (const modelName of models) {
+        try {
+          const model = genAI.getGenerativeModel({
+            model: modelName,
+            generationConfig: { temperature: 0.7 }
+          });
+          const res = await model.generateContent(prompt);
+          const text = res.response.text().trim();
+          if (text) {
+            saveConversationTurn(sessionId, cleanQuery, text, senderName, null, null);
+            return text;
+          }
+        } catch (e) {
+          logger.warn('LINEReply', `玩笑回覆模型 ${modelName} 失敗: ` + e.message);
+        }
+      }
+    } catch (e) {
+      logger.warn('LINEReply', '玩笑回覆失敗，改本地短回: ' + e.message);
+    }
+    const local = casualBanterFallback(cleanQuery, senderName);
+    saveConversationTurn(sessionId, cleanQuery, local, senderName, null, null);
+    return local;
+  }
+  if (casualBanter) {
+    const local = casualBanterFallback(cleanQuery, senderName);
+    saveConversationTurn(sessionId, cleanQuery, local, senderName, null, null);
+    return local;
   }
 
   // 2. 檢索上下文話題記憶（支援延續討論，同時嚴防自己跟自己跳針重複）
@@ -659,11 +731,16 @@ ${honorificDirective}
 
 8. 【日常閒聊】：簡短友善 1～2 句即可，不必硬扯股市。
 
+9. 【玩笑／嘴砲／借錢／貸款／請客／唬爛】（最高優先，自行判斷）：
+   - 只要語氣像在玩，就只回 1～2 句輕鬆話，絕對不要認真分析股市或做貸款／借錢規劃。
+   - 例如「房子貸款也要買」「借我錢」「年底五萬」→ 當玩笑帶過，不要給進場建議。
+
 ❌【禁止】：
 1. 不要重複上一則同樣開場／同樣新聞／同樣結尾。
 2. 封殺口頭禪：現金為王、手腳別亂、分批撿便宜、打到骨折、當沙包、血流成河。
 3. 封殺嗆人句：眼睛脫窗、你喝多了、聽不懂嗎、林北、你這咖、以及任何嘲諷。
 4. 不要公文標題式【看漲】【看跌】；回覆約 40～90 字，像正常人打字。
+5. 使用者開玩笑時，禁止一本正經長篇分析。`;
 
       const safetySettings = [
         { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
@@ -732,24 +809,25 @@ ${honorificDirective}
     }
   }
 
-  // 6. 生活瑣事 / 閒聊本地兜底
-  if (/百家|賭|賭場|百家樂/i.test(cleanQuery)) {
-    return '百家樂致富的永遠只有開賭場的老闆！進去都是給人送錢，想賺錢還是腳踏實地看盤做趨勢比較實在。';
+  // 6. 生活瑣事 / 閒聊 / 玩笑本地兜底（絕不認真講股）
+  if (isCasualBanter(cleanQuery) || /百家|賭|賭場|百家樂/i.test(cleanQuery)) {
+    if (/百家|賭|賭場|百家樂/i.test(cleanQuery)) {
+      return '這種我就不認真分析了，玩歸玩，真要靠這個致富機率太玄。';
+    }
+    return casualBanterFallback(cleanQuery, senderName);
   }
 
-  // 7. 明確的股市提問本地兜底（買什麼、推薦、大盤、消化時程）
-  if (cleanQuery.includes('消化') || cleanQuery.includes('長') || cleanQuery.includes('區間') || cleanQuery.includes('時間') || cleanQuery.includes('何時')) {
-    return `目前盤面處於回檔洗浮額階段，依照籌碼沉澱規律，這波賣壓消化通常需要 5 到 8 個交易日（約 1~2 週）。
-關鍵觀察兩個訊號：第一是成交量必須量縮至波段窒息量；第二是站回 5 日線且出現帶量長紅確認落底。在訊號確認前先保持耐心、防守為上！`;
+  // 7. 明確的股市提問本地兜底（避免「買／長」這種過寬關鍵字誤傷玩笑）
+  if (/(消化賣壓|整理區間|還要多久|何時落底|還要震盪多久)/.test(cleanQuery)) {
+    return `這波若在消化賣壓，常見要觀察約 1～2 週的量縮與站回均線；訊號沒出來前先續抱防守就好。`;
   }
 
-  if (cleanQuery.includes('買') || cleanQuery.includes('推薦') || cleanQuery.includes('選') || cleanQuery.includes('大盤') || cleanQuery.includes('看盤') || cleanQuery.includes('指數')) {
-    return `大盤這幾天權值股帶頭震盪，熱門飆股容易被洗盤，【明確不建議隨意追高】！
-想進場建議分批買抗震高息或市值型 ETF（如 00919、0056、006208），跌破五日線分批定額買最安全，手上務必保留現金！`;
+  if (/(推薦什麼|買什麼好|大盤怎麼看|指數怎麼看|還能追嗎)/.test(cleanQuery)) {
+    return `大盤若還在震盪，我偏保守不追高；比較穩的是分批看 006208／0056 這類，等站穩再加比較安心。`;
   }
 
   // 8. 非股票詢問的通用真人兜底（絕不再死板輸出股票定型文！）
-  return '剛剛網路訊號閃了一下沒聽清，兄弟你剛說啥？再說一次看看！';
+  return '剛沒聽清楚，你是問盤，還是在跟我开玩笑？再說一次就好。';
 };
 
 /**
