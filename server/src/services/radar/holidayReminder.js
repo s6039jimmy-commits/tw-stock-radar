@@ -51,7 +51,8 @@ ${body}
 };
 
 /**
- * 盤中／傍晚定時掃新聞：一旦宣布「明日颱風假」立刻推一次，不必等到 23:00
+ * 颱風假監看：實務上多半 20:00 後才宣布。
+ * 一偵測到立刻推，不依賴 14:05（那時通常還不知道）。
  * @returns {'sent'|'skip'|'fail'}
  */
 export const runTyphoonHolidayWatch = async () => {
@@ -66,26 +67,21 @@ export const runTyphoonHolidayWatch = async () => {
     return 'fail';
   }
 
-  if (!result?.newlyMarked || !result.typhoon) {
-    return 'skip';
-  }
+  if (!result?.typhoon) return 'skip';
 
   const { dateStr, name, title } = result.typhoon;
   const dedupeKey = `SENT_TYPHOON_${dateStr}`;
-  const already = await getSetting(dedupeKey);
-  if (already) {
-    logger.info('HolidayReminder', `颱風假 ${dateStr} 已推過，跳過`);
-    return 'skip';
-  }
+  // 以 DB 去重：進程重啟後 cache 可能重標，但不重複推播
+  if (await getSetting(dedupeKey)) return 'skip';
 
   const today = new Date().toLocaleDateString('zh-TW', { timeZone: 'Asia/Taipei' });
-  const html = `🌀 <b>財神熊｜臨時休市快訊 — ${today}</b>
+  const html = `🌀 <b>財神熊｜颱風／臨時休市快訊 — ${today}</b>
 
-偵測到新聞宣布「${name}」（${dateStr}）
+晚上新聞剛宣布「${name}」（${dateStr}）
 
 📰 ${title}
 
-<code>當日 08:40／14:05 戰報會自動暫停；恢復開盤再繼續追。</code>`;
+<code>休市當天 08:40／14:05 戰報會自動暫停；下個交易日開盤再繼續追。</code>`;
 
   const ok = await sendHTML(html);
   if (ok) await setSetting(dedupeKey, '1');

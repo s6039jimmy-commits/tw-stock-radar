@@ -85,12 +85,22 @@ export const startRadarJobs = () => {
   //   scanNightSession();
   // }, options);
   
-  // 🌀 每小時掃一次：新聞宣布颱風假／臨時休市 → 立刻推播，不必等到 23:00
-  cron.schedule('15 10-22 * * 1-5', async () => {
+  // 🌀 颱風假實務上多半晚上 20:00 後才宣布 → 20:00–23:45 每 15 分猛掃，一宣布立刻推
+  // （14:05 當下通常還不知道，不指望盤後文案先改；隔日 08:40 會再刷一次並停推）
+  cron.schedule('*/15 20-23 * * *', async () => {
     try {
       await runTyphoonHolidayWatch();
     } catch (err) {
-      logger.error('Scheduler', '颱風假監看異常', err);
+      logger.error('Scheduler', '颱風假晚間監看異常', err);
+    }
+  }, options);
+
+  // 🌀 半夜／清晨補網：若 23:45 後才見報，開盤前仍能標休市並停 08:40
+  cron.schedule('*/20 0-8 * * *', async () => {
+    try {
+      await runTyphoonHolidayWatch();
+    } catch (err) {
+      logger.error('Scheduler', '颱風假清晨監看異常', err);
     }
   }, options);
 

@@ -204,26 +204,47 @@ const twTomorrowDateStr = (baseDate = new Date()) => {
 
 /**
  * 從新聞標題偵測「明日颱風假／停止交易」
+ * 實務：證交所／地方政府多半晚上 20:00 後才拍板，白天 14:05 通常還不知道。
  * @returns {{ dateStr: string, name: string, title: string } | null}
  */
 export const detectTyphoonHolidayFromNews = async () => {
   try {
-    const [hRes, tRes] = await Promise.all([
+    const strip = (s = '') => String(s).replace(/<\/?mark>/gi, '').trim();
+    const [hRes, tRes, sRes] = await Promise.all([
       fetch('https://news.cnyes.com/api/v3/news/category/headline?limit=20').then((r) => r.json()).catch(() => null),
-      fetch('https://news.cnyes.com/api/v3/news/category/tw_stock?limit=25').then((r) => r.json()).catch(() => null)
+      fetch('https://news.cnyes.com/api/v3/news/category/tw_stock?limit=25').then((r) => r.json()).catch(() => null),
+      // 關鍵字直搜：晚間快訊不一定進分類頭條
+      fetch('https://api.cnyes.com/media/api/v1/search?q=' + encodeURIComponent('颱風假 休市'), {
+        headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' }
+      }).then((r) => r.json()).catch(() => null)
     ]);
-    const items = [...(hRes?.items?.data || []), ...(tRes?.items?.data || [])];
-    const re = /(颱風假|天然災害.*休市|休市一天|停止交易|暫停交易|不开市|不開市|明天休市|明日休市|宣布休市)/;
+
+    const items = [
+      ...(hRes?.items?.data || []),
+      ...(tRes?.items?.data || []),
+      ...(sRes?.items?.data || [])
+    ];
+    const re = /(颱風假|天然災害.*休市|市場.*休市|證交所.*休市|休市一天|停止交易|暫停交易|不開市|明天休市|明日休市|宣布休市|取消交易)/;
     const tomorrowStr = twTomorrowDateStr();
     const todayStr = twDateStr(new Date());
+    const nowSec = Math.floor(Date.now() / 1000);
 
+    // 只採近 36 小時，避免舊颱風稿誤判
+    const fresh = [];
     for (const item of items) {
-      const title = (item.title || '').trim();
+      const title = strip(item.title || '');
       if (!title || !re.test(title)) continue;
+      const pub = item.publishAt || 0;
+      const pubSec = pub > 1e12 ? Math.floor(pub / 1000) : pub;
+      if (pubSec && nowSec - pubSec > 36 * 3600) continue;
+      fresh.push({ title, pubSec: pubSec || 0 });
+    }
+    fresh.sort((a, b) => b.pubSec - a.pubSec);
 
-      // 標題若明確講今天／盤中停止，標今天；否則預設明日（常見「宣布明日颱風假」）
+    for (const { title } of fresh) {
+      // 標題若明確講今天／盤中停止，標今天；晚間宣布多半是「明天休市」
       let dateStr = tomorrowStr;
-      let name = '颱風／臨時休市';
+      let name = '颱風／臨時休市（明日）';
       if (/(今日|今天|盤中).*(休市|停止交易|暫停交易)/.test(title) || /(休市|停止交易|暫停交易).*(今日|今天)/.test(title)) {
         dateStr = todayStr;
         name = '颱風／臨時休市（今日）';
