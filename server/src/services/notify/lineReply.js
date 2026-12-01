@@ -521,21 +521,22 @@ ${isHeshun ? '開頭可稱呼「和順老闆，」。嚴禁出現「星森」。
   // 取得即時行情數據（美股用 Yahoo Finance，台股用 Fugle）
   let quoteInfo = '';
   let currentQuote = null;
+  let usQuote = null;
 
   if (detectedSymbol) {
     if (isUSStock || resolvedUS) {
       try {
-        const uq = resolvedUS?.quote || await fetchYahooQuoteCached(detectedSymbol);
-        if (uq) {
-          const price = uq.regularMarketPrice || 0;
-          const change = parseFloat(uq.regularMarketChange || 0);
-          const changePct = parseFloat(uq.regularMarketChangePercent || 0);
+        usQuote = resolvedUS?.quote || await fetchYahooQuoteCached(detectedSymbol);
+        if (usQuote) {
+          const price = usQuote.regularMarketPrice || 0;
+          const change = parseFloat(usQuote.regularMarketChange || 0);
+          const changePct = parseFloat(usQuote.regularMarketChangePercent || 0);
           const sign = change >= 0 ? '+' : '';
           const unit = detectedSymbol.startsWith('^') ? '點' : '美元';
-          const ma50 = uq.fiftyDayAverage ? `，50日線 ${uq.fiftyDayAverage.toFixed(2)}` : '';
-          const ma200 = uq.twoHundredDayAverage ? `，200日線 ${uq.twoHundredDayAverage.toFixed(2)}` : '';
-          const hi52 = uq.fiftyTwoWeekHigh ? `，52週高 ${uq.fiftyTwoWeekHigh.toFixed(2)}` : '';
-          quoteInfo = `\n【${detectedSymbol} ${stockName} 美股即時數據】：現報 ${price} ${unit} (${sign}${change.toFixed(2)} / ${sign}${changePct.toFixed(2)}%)，今日高低 ${uq.regularMarketDayLow || price} ~ ${uq.regularMarketDayHigh || price}${ma50}${ma200}${hi52}`;
+          const ma50 = usQuote.fiftyDayAverage ? `，50日線 ${usQuote.fiftyDayAverage.toFixed(2)}` : '';
+          const ma200 = usQuote.twoHundredDayAverage ? `，200日線 ${usQuote.twoHundredDayAverage.toFixed(2)}` : '';
+          const hi52 = usQuote.fiftyTwoWeekHigh ? `，52週高 ${usQuote.fiftyTwoWeekHigh.toFixed(2)}` : '';
+          quoteInfo = `\n【${detectedSymbol} ${stockName} 美股即時數據】：現報 ${price} ${unit} (${sign}${change.toFixed(2)} / ${sign}${changePct.toFixed(2)}%)，今日高低 ${usQuote.regularMarketDayLow || price} ~ ${usQuote.regularMarketDayHigh || price}${ma50}${ma200}${hi52}`;
         }
       } catch (e) {
         logger.warn('LINEReply', `查詢美股報價 ${detectedSymbol} 失敗: ` + e.message);
@@ -558,6 +559,24 @@ ${isHeshun ? '開頭可稱呼「和順老闆，」。嚴禁出現「星森」。
         logger.warn('LINEReply', `查詢台股報價 ${detectedSymbol} 失敗: ` + e.message);
       }
     }
+  }
+
+  // 短問美股代號（如「EWT?」「QQQM」）：先給報價＋明確看法，避免 Gemini 慢／失敗導致沒回覆
+  const tickerOnly = /^[\^]?[A-Za-z]{1,5}\??$/i.test(cleanQuery.replace(/\s+/g, ''));
+  if (resolvedUS && usQuote && tickerOnly) {
+    const price = usQuote.regularMarketPrice || 0;
+    const changePct = parseFloat(usQuote.regularMarketChangePercent || 0);
+    const sign = changePct >= 0 ? '+' : '';
+    const unit = detectedSymbol.startsWith('^') ? '點' : '美元';
+    let call;
+    if (changePct >= 1.5) call = '我偏多，這個位置可以跟／可以追。';
+    else if (changePct >= 0.3) call = '我偏多，可以逢回接。';
+    else if (changePct <= -1.5) call = '我偏保守，先別追。';
+    else if (changePct <= -0.3) call = '偏弱一點，先看半小時再决定。';
+    else call = '區間整理，先看半小時再决定，不是預設不能追。';
+    const text = `${detectedSymbol}（${stockName}）現報 ${price} ${unit}（${sign}${changePct.toFixed(2)}%）。${call}`;
+    saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
+    return text;
   }
 
   // 計算台灣當地時間與台股開盤狀態（防止 08:40 盤前把昨收當成盤中在動）
@@ -774,6 +793,25 @@ ${honorificDirective}
       }
     } catch (err) {
       logger.warn('LINEReply', 'Gemini 呼叫流程異常: ' + err.message);
+    }
+  }
+
+  // 5a. 美股兜底（Gemini 失敗時也不能裝沒聽到）
+  if (detectedSymbol && usQuote) {
+    const price = usQuote.regularMarketPrice || 0;
+    if (price > 0) {
+      const changePct = parseFloat(usQuote.regularMarketChangePercent || 0);
+      const sign = changePct >= 0 ? '+' : '';
+      const unit = detectedSymbol.startsWith('^') ? '點' : '美元';
+      let call;
+      if (changePct >= 1.5) call = '我偏多，可以追／可以跟。';
+      else if (changePct >= 0.3) call = '我偏多，可以逢回接。';
+      else if (changePct <= -1.5) call = '我偏保守，先別追。';
+      else if (changePct <= -0.3) call = '偏弱，先看半小時再决定。';
+      else call = '整理中，先看半小時再选边。';
+      const text = `${detectedSymbol}（${stockName || detectedSymbol}）現報 ${price} ${unit}（${sign}${changePct.toFixed(2)}%）。${call}`;
+      saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
+      return text;
     }
   }
 
