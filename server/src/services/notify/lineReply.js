@@ -157,7 +157,10 @@ export const resolveUSStock = (query) => resolveUSStockFromMap(query);
 
 export const resolveUSStockAsync = async (query) => {
   const mapped = resolveUSStockFromMap(query);
-  if (mapped) return mapped;
+  if (mapped) {
+    const quote = await fetchYahooQuoteCached(mapped.symbol);
+    return { ...mapped, quote: quote || null };
+  }
 
   const candidates = extractUSTickerCandidates(query);
   for (const symbol of candidates) {
@@ -300,6 +303,28 @@ const casualBanterFallback = (query, senderName = '') => {
     return `${honor}可以啊，等你先賺到再回來兌現，我這先記小本本。`;
   }
   return `${honor}知道你在玩啦，我就不一本正經回答了。有正事再叫我。`;
+};
+
+/** 美股／台股共用：依漲跌幅給明確可追判斷（兩邊同一套） */
+const callByChangePct = (changePct) => {
+  const pct = parseFloat(changePct) || 0;
+  if (pct >= 1.5) return '我偏多，可以追／可以跟。';
+  if (pct >= 0.3) return '我偏多，可以逢回接。';
+  if (pct <= -1.5) return '我偏保守，先別追。';
+  if (pct <= -0.3) return '偏弱一點，先看半小時再决定。';
+  return '整理中，先看半小時再选边，不是預設不能追。';
+};
+
+/** 美股／台股共用短回格式 */
+const formatTickerSnapReply = ({ symbol, name, price, changePct, currency }) => {
+  const pct = parseFloat(changePct) || 0;
+  const sign = pct >= 0 ? '+' : '';
+  return `${symbol}（${name || symbol}）現報 ${price} ${currency}（${sign}${pct.toFixed(2)}%）。${callByChangePct(pct)}`;
+};
+
+const isTickerOnlyQuery = (query) => {
+  const q = String(query || '').replace(/\s+/g, '');
+  return /^[\^]?[A-Za-z]{1,5}\??$/i.test(q) || /^\d{4,6}\??$/.test(q);
 };
 
 export const getConversationHistory = (sessionId) => {
@@ -561,22 +586,36 @@ ${isHeshun ? '開頭可稱呼「和順老闆，」。嚴禁出現「星森」。
     }
   }
 
-  // 短問美股代號（如「EWT?」「QQQM」）：先給報價＋明確看法，避免 Gemini 慢／失敗導致沒回覆
-  const tickerOnly = /^[\^]?[A-Za-z]{1,5}\??$/i.test(cleanQuery.replace(/\s+/g, ''));
-  if (resolvedUS && usQuote && tickerOnly) {
-    const price = usQuote.regularMarketPrice || 0;
-    const changePct = parseFloat(usQuote.regularMarketChangePercent || 0);
-    const sign = changePct >= 0 ? '+' : '';
-    const unit = detectedSymbol.startsWith('^') ? '點' : '美元';
-    let call;
-    if (changePct >= 1.5) call = '我偏多，這個位置可以跟／可以追。';
-    else if (changePct >= 0.3) call = '我偏多，可以逢回接。';
-    else if (changePct <= -1.5) call = '我偏保守，先別追。';
-    else if (changePct <= -0.3) call = '偏弱一點，先看半小時再决定。';
-    else call = '區間整理，先看半小時再决定，不是預設不能追。';
-    const text = `${detectedSymbol}（${stockName}）現報 ${price} ${unit}（${sign}${changePct.toFixed(2)}%）。${call}`;
-    saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
-    return text;
+  // 短問代號（美股「EWT?」／台股「2330?」同一套）：先報價＋明確看法，避免沒回覆
+  if (detectedSymbol && isTickerOnlyQuery(cleanQuery)) {
+    if (usQuote) {
+      const price = usQuote.regularMarketPrice || 0;
+      const changePct = parseFloat(usQuote.regularMarketChangePercent || 0);
+      const text = formatTickerSnapReply({
+        symbol: detectedSymbol,
+        name: stockName,
+        price,
+        changePct,
+        currency: detectedSymbol.startsWith('^') ? '點' : '美元'
+      });
+      saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
+      return text;
+    }
+    if (currentQuote) {
+      const price = currentQuote.closePrice || currentQuote.lastPrice || 0;
+      const changePct = parseFloat(currentQuote.changePercent || 0);
+      if (price > 0) {
+        const text = formatTickerSnapReply({
+          symbol: detectedSymbol,
+          name: stockName || currentQuote.name,
+          price,
+          changePct,
+          currency: '元'
+        });
+        saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
+        return text;
+      }
+    }
   }
 
   // 計算台灣當地時間與台股開盤狀態（防止 08:40 盤前把昨收當成盤中在動）
@@ -796,54 +835,33 @@ ${honorificDirective}
     }
   }
 
-  // 5a. 美股兜底（Gemini 失敗時也不能裝沒聽到）
+  // 5. 美股／台股共用兜底（Gemini 失敗也不能裝沒聽到；兩邊同一套判斷）
   if (detectedSymbol && usQuote) {
     const price = usQuote.regularMarketPrice || 0;
     if (price > 0) {
-      const changePct = parseFloat(usQuote.regularMarketChangePercent || 0);
-      const sign = changePct >= 0 ? '+' : '';
-      const unit = detectedSymbol.startsWith('^') ? '點' : '美元';
-      let call;
-      if (changePct >= 1.5) call = '我偏多，可以追／可以跟。';
-      else if (changePct >= 0.3) call = '我偏多，可以逢回接。';
-      else if (changePct <= -1.5) call = '我偏保守，先別追。';
-      else if (changePct <= -0.3) call = '偏弱，先看半小時再决定。';
-      else call = '整理中，先看半小時再选边。';
-      const text = `${detectedSymbol}（${stockName || detectedSymbol}）現報 ${price} ${unit}（${sign}${changePct.toFixed(2)}%）。${call}`;
+      const text = formatTickerSnapReply({
+        symbol: detectedSymbol,
+        name: stockName,
+        price,
+        changePct: usQuote.regularMarketChangePercent,
+        currency: detectedSymbol.startsWith('^') ? '點' : '美元'
+      });
       saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
       return text;
     }
   }
-
-  // 5. 本地高智商量化引擎 (僅在有真實有效報價且股價大於 0 時兜底，嚴防無效股票或 0 元報價產生笑話)
   if (detectedSymbol && currentQuote) {
     const close = currentQuote.closePrice || currentQuote.lastPrice || 0;
     if (close > 0) {
-      const change = currentQuote.change || 0;
-      const changePct = parseFloat(currentQuote.changePercent || 0);
-      const sign = change >= 0 ? '+' : '';
-      const low = currentQuote.lowPrice || close;
-      const high = currentQuote.highPrice || close;
-      const pivot = (high + low + close) / 3;
-      const sup1 = (2 * pivot - high).toFixed(1);
-      const volume = currentQuote.total?.tradeVolume ? `，成交量 ${(currentQuote.total.tradeVolume / 1000).toFixed(1)}k 張` : '';
-
-      if (changePct <= -3.5) {
-        return `${detectedSymbol} ${stockName || detectedSymbol} 今天重挫 ${sign}${changePct.toFixed(2)}% 收在 ${close} 元${volume}，破線賣壓非常沉重。
-明確【不建議進場接刀】！短線下方支撐先看 ${sup1} 元；手上有持股的建議趁反彈減碼出清，若跌破今日低點 ${low.toFixed(1)} 元務必嚴格停損，千萬別盲目凹單！`;
-      } else if (changePct <= -1.0) {
-        return `${detectedSymbol} ${stockName || detectedSymbol} 今天回檔 ${sign}${changePct.toFixed(2)}% 收 ${close} 元${volume}，技術面回測均線整理。
-【暫不建議追價，先等回測站穩】！下方防守看 ${sup1} 元，有守再考慮分批低接；已有持股者續抱即可，跌破 ${low.toFixed(1)} 元再考慮減碼。`;
-      } else if (changePct >= 3.5) {
-        return `${detectedSymbol} ${stockName || detectedSymbol} 今天帶量強攻 ${sign}${changePct.toFixed(2)}% 衝到 ${close} 元${volume}，多方攻擊氣勢很強！
-【建議順勢加碼 / 偏多操作】！回測支撐 ${sup1} 元不破都是好買點；持有者建議抱緊讓獲利奔跑，將停利點設在 ${low.toFixed(1)} 元。`;
-      } else if (changePct >= 0.5) {
-        return `${detectedSymbol} ${stockName || detectedSymbol} 今天逆勢抗跌 ${sign}${changePct.toFixed(2)}% 收 ${close} 元${volume}，底部逐步墊高、守穩支撐。
-【建議逢拉回分批布局】！靠近 ${sup1} 元可分批少量買進；手上有持股的續抱即可，多方防守結構完好。`;
-      } else {
-        return `${detectedSymbol} ${stockName || detectedSymbol} 目前在 ${low.toFixed(1)} ~ ${high.toFixed(1)} 元窄幅整理，收 ${close} 元${volume}，多空量縮拉鋸。
-【空手不建議追，持股建議續抱】！未突破壓力前進場容易被磨損耐心，持股以 ${low.toFixed(1)} 元為防守點守住續抱即可。`;
-      }
+      const text = formatTickerSnapReply({
+        symbol: detectedSymbol,
+        name: stockName || currentQuote.name,
+        price: close,
+        changePct: currentQuote.changePercent,
+        currency: '元'
+      });
+      saveConversationTurn(sessionId, cleanQuery, text, senderName, detectedSymbol, stockName);
+      return text;
     }
   }
 
