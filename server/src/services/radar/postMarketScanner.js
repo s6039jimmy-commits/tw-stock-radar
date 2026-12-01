@@ -3,7 +3,7 @@ import { getQuote } from '../fugle/marketData.js';
 import { fetchTopHeadlines } from '../news/cnyesNews.js';
 import { sendHTML } from '../notify/telegram.js';
 import { GoogleGenerativeAI } from '@google/generative-ai';
-import { isTradingDay, getMarketHolidayAlerts } from '../../utils/helpers.js';
+import { isTradingDay } from '../../utils/helpers.js';
 import { LINE_CHANNEL_ID } from '../../config/index.js';
 import { buildPushSystemPreamble, savePushContext } from '../ai/caishenBear.js';
 import YahooFinance from 'yahoo-finance2';
@@ -261,12 +261,7 @@ export const runPostMarketScan = async () => {
 
     const newsText = (news || []).map((n, i) => `${i + 1}. ${n.title}`).join('\n');
 
-    const holidayAlerts = getMarketHolidayAlerts();
-    let holidaySection = '';
-    if (holidayAlerts.length > 0) {
-      holidaySection = '\n' + holidayAlerts.join('\n') + '\n';
-    }
-
+    // 休市提醒改由前一天 23:00 專推，不再塞進 14:05
     const ruleCtx = {
       tseClose, tseChange, tsePointsStr, price56, change56, price6208, change6208,
       tsmcChange, soxChange, tsmChange, nqChange, topNewsTitle: news?.[0]?.title
@@ -352,7 +347,7 @@ ${newsText || '暫無重大新聞'}
 • <b>006208 富邦台50：</b><code>NT$ ${price6208} (${sign6208}${change6208}%)</code>
 • <b>台積電：</b><code>NT$ ${tsmcPrice} (${tsmcSign}${tsmcChange}%)</code>
 • <b>外盤參考：</b><code>費半 ${soxSign}${soxChange}%｜TSM ${tsmSign}${tsmChange}%｜NQ ${nqSign}${nqChange}%</code>
-${holidaySection}
+
 ${aiVerdict}`;
 
     const ok = await sendHTML(html);

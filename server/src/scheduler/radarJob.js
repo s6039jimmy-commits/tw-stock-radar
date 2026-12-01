@@ -9,6 +9,7 @@ import { runPreMarketScan } from '../services/radar/preMarketScanner.js';
 import { runOpenMarketScan } from '../services/radar/openMarketScanner.js';
 import { runPostMarketScan } from '../services/radar/postMarketScanner.js';
 import { runMiddayScan } from '../services/radar/middayScanner.js';
+import { runHolidayReminder } from '../services/radar/holidayReminder.js';
 import { getTradeStats, getSetting, setSetting } from '../db/database.js';
 import { sendDailySummary } from '../services/notify/telegram.js';
 import { logger } from '../utils/logger.js';
@@ -30,7 +31,7 @@ export const runCustomScan = async () => {
   }
 };
 
-export { runPreMarketScan, runOpenMarketScan, runMiddayScan };
+export { runPreMarketScan, runOpenMarketScan, runMiddayScan, runHolidayReminder };
 
 export const runNightScan = async () => {
   await scanNightSession();
@@ -66,6 +67,7 @@ export const runPostMarketStockScan = async () => {
 
 let isPreMarketRunning = false;
 let isPostMarketRunning = false;
+let isHolidayReminderRunning = false;
 
 export const startRadarJobs = () => {
   const options = { timezone: 'Asia/Taipei' };
@@ -118,7 +120,30 @@ export const startRadarJobs = () => {
   // 🍱 12:00 午盤快報（已依指示停用主動推播，改由使用者在群組 @財神熊 查詢以節省免費額度）
   // cron.schedule('0 12 * * 1-5', async () => { ... });
 
-  // 🎯 14:05 盤後推播：盤後整理／明日觀察（與 08:40 同一套財神熊口徑；連假休市不推播）
+  // 🌙 休市前一天 23:00：國定假日／週末／美股節日提醒（獨立推播，不塞 14:05）
+  cron.schedule('0 23 * * *', async () => {
+    const todayDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date());
+    const sent = await getSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`);
+    if (sent || isHolidayReminderRunning) {
+      logger.info('Scheduler', '今日 23:00 休市提醒已發送或正在執行中，跳過');
+      return;
+    }
+    isHolidayReminderRunning = true;
+    await setSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`, 'SENDING');
+    try {
+      const result = await runHolidayReminder();
+      if (result === 'sent') await setSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`, '1');
+      else if (result === 'skip') await setSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`, 'SKIP');
+      else await setSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`, ''); // fail 可補發
+    } catch (err) {
+      logger.error('Scheduler', '23:00 休市提醒異常', err);
+      await setSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`, '');
+    } finally {
+      isHolidayReminderRunning = false;
+    }
+  }, options);
+
+  // 🎯 14:05 盤後推播：盤後整理／明日觀察（與 08:40 同一套財神熊口徑；連假休市不推播；休市提醒改 23:00）
   cron.schedule('5 14 * * 1-5', async () => {
     if (isTradingDay()) {
       const todayDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date());
@@ -150,7 +175,6 @@ export const startRadarJobs = () => {
   // 🛡️ 智慧開機補發檢查：避開整點，僅在錯過時間後才啟動補發（防與正排程在同一分鐘併發重覆送出）
   const runCatchupChecks = async () => {
     try {
-      if (!isTradingDay()) return;
       const now = new Date();
       const parts = new Intl.DateTimeFormat('en-US', { 
         timeZone: 'Asia/Taipei', 
@@ -162,6 +186,29 @@ export const startRadarJobs = () => {
       const minute = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
       const totalMinutes = hour * 60 + minute;
       const todayDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(now);
+
+      // 0. 23:00 休市提醒補發（每天都可能，不限交易日）：23:02 ~ 23:30
+      if (totalMinutes >= 23 * 60 + 2 && totalMinutes <= 23 * 60 + 30) {
+        const sent = await getSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`);
+        if (!sent && !isHolidayReminderRunning) {
+          logger.info('Scheduler', '🔄 補發 23:00 休市提醒...');
+          isHolidayReminderRunning = true;
+          await setSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`, 'SENDING');
+          try {
+            const result = await runHolidayReminder();
+            if (result === 'sent') await setSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`, '1');
+            else if (result === 'skip') await setSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`, 'SKIP');
+            else await setSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`, '');
+          } catch (err) {
+            logger.error('Scheduler', '補發 23:00 異常', err);
+            await setSetting(`SENT_HOLIDAY_REMINDER_${todayDate}`, '');
+          } finally {
+            isHolidayReminderRunning = false;
+          }
+        }
+      }
+
+      if (!isTradingDay()) return;
 
       // 1. 08:40 盤前補發：僅在 08:42 ~ 09:01 間檢查（延後 2 分鐘，確保 08:40 正排程完成而不重疊）
       if (totalMinutes >= 8 * 60 + 42 && totalMinutes <= 9 * 60 + 1) {
