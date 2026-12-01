@@ -6,51 +6,121 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 import { isTradingDay, getMarketHolidayAlerts } from '../../utils/helpers.js';
 import { LINE_CHANNEL_ID } from '../../config/index.js';
 import { buildPushSystemPreamble, savePushContext } from '../ai/caishenBear.js';
+import YahooFinance from 'yahoo-finance2';
 
-function generatePostMarketRuleBased({ tseClose, tseChange, tseChangePercent, price56, change56, price6208, change6208, topNewsTitle }) {
-  const cPct = parseFloat(tseChangePercent) || 0;
+const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
 
-  let trend = '【高檔震盪】';
-  let reason = topNewsTitle ? `市場焦點在於「${topNewsTitle}」，今日多空呈現拉鋸消化。` : '盤面缺乏重大單一事件衝擊，整體處於區間消化整理。';
-  let etfStatus = `0056 (${change56}%) 與 006208 (${change6208}%) 處於區間震盪整理。`;
-  let canChase = '【續抱不動，空手不建議追高】';
-  let action = '【建議持股續抱，暫不建議進場追買】— 原因：大盤量縮整理方向未明，手上有部位續抱防守即可，空手者切勿心急追高。';
+function usChangePct(quote) {
+  if (!quote) return 0;
+  for (const raw of [quote.postMarketChangePercent, quote.preMarketChangePercent, quote.regularMarketChangePercent]) {
+    if (raw === undefined || raw === null || Number.isNaN(parseFloat(raw))) continue;
+    return parseFloat(raw);
+  }
+  return 0;
+}
 
-  if (cPct <= -2.0) {
-    trend = '【空方全面殺盤】';
-    reason = topNewsTitle
-      ? `受「${topNewsTitle}」等重大利空風暴席捲，引爆市場恐慌與外資主力集中倒貨！`
-      : '外圍重大突發利空重擊市場信心，引發權值股與外資主力集體恐慌性倒貨！';
-    etfStatus = `0056 抗跌 (${change56}%)，006208 隨權值重挫回檔 (${change6208}%)。`;
-    canChase = '【明確不可追，建議減碼】';
-    action = '【強烈不建議進場，建議逢反彈減碼出清】— 原因：市場受重大利空籠罩引發多殺多，持股若轉弱先減碼 1/3 收回現金避險！';
-  } else if (cPct <= -1.0) {
-    trend = '【空方壓制】';
-    reason = topNewsTitle
-      ? `受到「${topNewsTitle}」等負面消息壓制，多方買盤退縮，權值股承壓回檔。`
-      : '市場觀望氣氛濃厚且外圍利空壓頂，多方買盤縮手引發回檔修正。';
-    etfStatus = `0056 高股息相對抗跌 (${change56}%)，006208 市值型隨大盤回檔整理 (${change6208}%)。`;
-    canChase = '【不建議進場接刀】';
-    action = '【明確不建議進場，建議保留現金等待築底】— 原因：大盤利空賣壓尚未完全消化，空手者切勿盲目接刀。';
-  } else if (cPct >= 1.0) {
-    trend = '【多方攻擊】';
-    reason = topNewsTitle
-      ? `受「${topNewsTitle}」等重磅利多帶動，法人買盤大舉湧入權值股點火！`
-      : '外圍利多激勵與國際熱錢回流，大型權值股同步發動攻勢帶領大盤衝高！';
-    etfStatus = `006208 權值動能強勁 (${change6208}%)，0056 穩定向上 (${change56}%)，多頭架構完好。`;
-    canChase = '【強烈建議逢低分批買進】';
-    action = '【明確建議加碼買進】— 原因：多方攻擊動能強勁，若手中部位拉回有守，建議分批加碼核心持股！';
-  } else if (cPct > 0) {
-    trend = '【震盪偏多】';
-    reason = topNewsTitle
-      ? `受「${topNewsTitle}」消息支撐，買盤逐步回流，盤面維持偏多輪動。`
-      : '多方買盤穩步護盤，類股維持良性輪動。';
-    etfStatus = `0056 與 006208 表現穩健，盤面呈現良性輪動。`;
-    canChase = '【建議逢低分批布局】';
-    action = '【建議逢低分批加碼】— 原因：盤面結構穩健，建議趁盤中壓回時分批布局優質標的。';
+function fmtPct(v) {
+  const n = parseFloat(v) || 0;
+  return `${n >= 0 ? '+' : ''}${n.toFixed(2)}`;
+}
+
+/**
+ * 14:05：以「今日台股收盤」為主，美股／期貨只當明日觀察參考（可背離）
+ */
+function buildPostBias({ tseChange, tsmcChange, change6208, soxChange, tsmChange, nqChange }) {
+  const tw = parseFloat(tseChange) || 0;
+  const tsmc = parseFloat(tsmcChange) || 0;
+  const etf = parseFloat(change6208) || 0;
+  const sox = parseFloat(soxChange) || 0;
+  const tsm = parseFloat(tsmChange) || 0;
+  const nq = parseFloat(nqChange) || 0;
+
+  const twScore =
+    (tw >= 0.5 ? 2 : tw <= -0.5 ? -2 : tw > 0 ? 1 : tw < 0 ? -1 : 0) +
+    (tsmc >= 0.5 ? 1 : tsmc <= -0.5 ? -1 : 0) +
+    (etf >= 0.4 ? 1 : etf <= -0.4 ? -1 : 0);
+
+  // 外盤僅作參考，權重低於台股今日結構
+  const usScore =
+    (sox >= 0.3 ? 1 : sox <= -0.3 ? -1 : 0) +
+    (tsm >= 0.3 ? 1 : tsm <= -0.3 ? -1 : 0) +
+    (nq >= 0.25 ? 1 : nq <= -0.25 ? -1 : 0);
+
+  const score = twScore * 2 + usScore;
+  const twGreen = tw > 0;
+  const twRed = tw < 0;
+  const usGreen = sox > 0 && tsm > 0;
+  const usRed = sox < 0 && tsm < 0;
+  const divergeTwUpUsDown = twGreen && usRed;
+  const divergeTwDownUsUp = twRed && usGreen;
+
+  let bias = 'neutral';
+  let note = '';
+
+  if (divergeTwUpUsDown) {
+    bias = tw >= 0.5 ? 'bull' : 'neutral';
+    note = '今日台股偏強、外盤偏弱，屬常見背離；明日先看台股自身能否續強，不要死跟美股。';
+  } else if (divergeTwDownUsUp) {
+    bias = tw <= -0.5 ? 'bear' : 'neutral';
+    note = '今日台股偏弱、外盤偏強，明日也不要只因美股紅就無腦看多。';
+  } else if (score >= 4 || (twScore >= 2 && usScore >= 0)) {
+    bias = 'bull';
+  } else if (score <= -4 || (twScore <= -2 && usScore <= 0)) {
+    bias = 'bear';
   }
 
-  return `• 今日結構／明日觀察：${trend}\n• 今天漲跌核心原因：${reason}\n• 0056 / 006208 現況：${etfStatus}\n• 能不能追：${canChase}\n• 明日應對：${action}`;
+  return { bias, score, note, divergeTwUpUsDown, divergeTwDownUsUp, twScore, usScore };
+}
+
+function generatePostMarketRuleBased(ctx) {
+  const {
+    tseClose, tseChange, tsePointsStr, price56, change56, price6208, change6208,
+    tsmcChange, soxChange, tsmChange, nqChange, topNewsTitle
+  } = ctx;
+  const { bias, note } = buildPostBias(ctx);
+  const newsBit = topNewsTitle ? `今天消息面也在看「${topNewsTitle}」。` : '';
+  const dataBit = `加權 ${tseClose}（${tsePointsStr}／${fmtPct(tseChange)}%）、006208 ${fmtPct(change6208)}%、0056 ${fmtPct(change56)}%、2330 ${fmtPct(tsmcChange)}%；外盤參考費半 ${fmtPct(soxChange)}%、TSM ${fmtPct(tsmChange)}%、NQ ${fmtPct(nqChange)}%`;
+
+  if (bias === 'bull') {
+    return [
+      '• 今日結構／明日觀察：【震盪偏多】',
+      `• 今天漲跌核心原因：${dataBit}。台股今日結構偏多。${note || ''}${newsBit}`,
+      `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%，跟著大盤節奏看即可。`,
+      '• 能不能追：【續抱為主，拉回再考慮接，不建議追高】',
+      '• 明日應對：【偏多續抱／逢回可接】— 先看加權能否站穩今日收盤附近；今晚美股若大變盤再調整。'
+    ].join('\n');
+  }
+
+  if (bias === 'bear') {
+    return [
+      '• 今日結構／明日觀察：【震盪偏空】',
+      `• 今天漲跌核心原因：${dataBit}。台股今日結構偏弱。${note || ''}${newsBit}`,
+      `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%，先看有沒有守住。`,
+      '• 能不能追：【先別追，等穩住再看】',
+      '• 明日應對：【先防禦／不急進場】— 盯今日低點與收盤附近；外盤若翻紅也不必立刻追。'
+    ].join('\n');
+  }
+
+  return [
+    '• 今日結構／明日觀察：【高檔震盪／多空拉鋸】',
+    `• 今天漲跌核心原因：${dataBit}。方向還沒一邊倒。${note || ''}${newsBit}`,
+    `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%，先觀察即可。`,
+    '• 能不能追：【續抱觀察，空手先不追】',
+    '• 明日應對：【續抱觀察】— 等明天開盤半小時量價再說，不硬猜漲跌。'
+  ].join('\n');
+}
+
+function sanitizePostVerdict(text, bias) {
+  if (!text) return text;
+  if (bias === 'bull' && /(明天一定跌|全面崩盤|趕快砍光|空方全面殺盤)/.test(text)) {
+    logger.warn('PostMarket', 'AI 在偏多結構下過度唱空，改採規則引擎');
+    return null;
+  }
+  if (bias === 'bear' && /(明天一定漲|開高衝鋒|全力加倉買進)/.test(text)) {
+    logger.warn('PostMarket', 'AI 在偏空結構下過度唱多，改採規則引擎');
+    return null;
+  }
+  return text;
 }
 
 export const runPostMarketScan = async () => {
@@ -59,7 +129,7 @@ export const runPostMarketScan = async () => {
     return false;
   }
 
-  logger.info('PostMarket', '📊 執行 14:05 大盤明日漲跌預測推播...');
+  logger.info('PostMarket', '📊 執行 14:05 盤後整理／明日觀察推播...');
 
   const hasTarget = LINE_CHANNEL_ID || process.env.LINE_CHANNEL_ID || process.env.LINE_CHANNEL_ACCESS_TOKEN || (process.env.ENABLE_TELEGRAM === 'true' && process.env.TELEGRAM_CHAT_ID);
   if (!hasTarget) {
@@ -70,13 +140,16 @@ export const runPostMarketScan = async () => {
   const today = new Date().toLocaleDateString('zh-TW', { timeZone: 'Asia/Taipei' });
 
   try {
-    const [q56, q6208, tseQuote, tsmcQuote, honhaiQuote, news] = await Promise.all([
+    const [q56, q6208, tseQuote, tsmcQuote, honhaiQuote, news, soxQuote, tsmQuote, nqQuote] = await Promise.all([
       getQuote('0056'),
       getQuote('006208'),
       getQuote('IX0001'),
       getQuote('2330'),
       getQuote('2317'),
-      fetchTopHeadlines(12)
+      fetchTopHeadlines(12),
+      yahooFinance.quote('^SOX').catch(() => null),
+      yahooFinance.quote('TSM').catch(() => null),
+      yahooFinance.quote('NQ=F').catch(() => null)
     ]);
 
     const price56 = q56?.closePrice || q56?.lastPrice || 0;
@@ -107,63 +180,83 @@ export const runPostMarketScan = async () => {
     const honhaiChange = parseFloat(honhaiQuote?.changePercent || honhaiQuote?.change || 0);
     const honhaiSign = honhaiChange >= 0 ? '+' : '';
 
+    const soxChangeNum = usChangePct(soxQuote);
+    const tsmChangeNum = usChangePct(tsmQuote);
+    const nqChangeNum = usChangePct(nqQuote);
+    const soxChange = soxChangeNum.toFixed(2);
+    const tsmChange = tsmChangeNum.toFixed(2);
+    const nqChange = nqChangeNum.toFixed(2);
+    const soxSign = soxChangeNum >= 0 ? '+' : '';
+    const tsmSign = tsmChangeNum >= 0 ? '+' : '';
+    const nqSign = nqChangeNum >= 0 ? '+' : '';
+
     const newsText = (news || []).map((n, i) => `${i + 1}. ${n.title}`).join('\n');
 
-    // 檢查明日台股或美股是否有休市（提前在 14:05 預告）
     const holidayAlerts = getMarketHolidayAlerts();
     let holidaySection = '';
     if (holidayAlerts.length > 0) {
       holidaySection = '\n' + holidayAlerts.join('\n') + '\n';
     }
 
-    let aiVerdict = generatePostMarketRuleBased({ tseClose, tseChange, tseChangePercent: tseChange, price56, change56, price6208, change6208, topNewsTitle: news?.[0]?.title });
+    const ruleCtx = {
+      tseClose, tseChange, tsePointsStr, price56, change56, price6208, change6208,
+      tsmcChange, soxChange, tsmChange, nqChange, topNewsTitle: news?.[0]?.title
+    };
+    const { bias, score, note } = buildPostBias(ruleCtx);
+    logger.info('PostMarket', `14:05 風向 bias=${bias} score=${score} note=${note || '-'} TW=${tseChange}% SOX=${soxChange}%`);
+
+    let aiVerdict = generatePostMarketRuleBased(ruleCtx);
+
+    const biasDirective = bias === 'bull'
+      ? `【綜合判定＝偏多 score ${score}】以今日台股收盤為主。可寫震盪偏多／續抱。${note || ''} 不要神預測明天必漲，也不要只因外盤弱就改口崩盤。`
+      : bias === 'bear'
+        ? `【綜合判定＝偏保守 score ${score}】以今日台股收盤為主。可寫震盪偏空／先防禦。${note || ''} 不要硬拗明天必大漲。`
+        : `【綜合判定＝中性 score ${score}】誠實寫震盪拉鋸。${note || '台股與外盤可能不同步，把背離講清楚。'} 不要保證漲跌。`;
 
     if (process.env.GEMINI_API_KEY) {
       try {
         const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-        const dayBias = tseChange >= 0.3 ? 'bull' : tseChange <= -0.3 ? 'bear' : 'neutral';
-        const dayBiasRule = dayBias === 'bull'
-          ? '今日大盤收紅：明日觀察可寫震盪偏多／續抱，禁止無故改口唱大崩盤。'
-          : dayBias === 'bear'
-            ? '今日大盤收黑：明日觀察可寫震盪偏空／先防禦，禁止硬拗明天必大漲。'
-            : '今日大盤平盤附近：誠實寫震盪，不要神預測明天必漲必跌。';
-
         const prompt = `${buildPushSystemPreamble('14:05 盤後整理推播')}
 
-今日台股盤後數據已正式結算。
-禁止亂猜「明天一定漲／跌」；只能依今天真實收盤給「明日觀察重點」。口吻要像群組財神熊本人。
+今日台股已收盤。這則要和 08:40 盤前風向同一個人、同一套溫和語氣。
+重點是「今日結構＋明日觀察」，不是算命「明天一定漲／跌」。
+台股今日收盤權重最高；美股／期貨只是參考，歷史上常有台股與美股不同步，遇到背離要明說。
 
-${dayBiasRule}
+${biasDirective}
 
-【今日收盤真實數據】：
-- 加權指數大盤：收盤 ${tseClose} 點 (${tsePointsStr} 點 / ${tseSign}${tseChange}%)，成交量約 ${tseValBillion} 億元
-- 0056 (元大高股息)：收盤價 NT$ ${price56} (${sign56}${change56}%)
-- 006208 (富邦台50)：收盤價 NT$ ${price6208} (${sign6208}${change6208}%)
-- 台積電 (2330)：收盤價 NT$ ${tsmcPrice} (${tsmcSign}${tsmcChange}%)
-- 鴻海 (2317)：收盤價 NT$ ${honhaiPrice} (${honhaiSign}${honhaiChange}%)
+【今日台股收盤（主軸）】：
+- 加權指數：${tseClose} 點 (${tsePointsStr} 點 / ${tseSign}${tseChange}%)，成交約 ${tseValBillion} 億
+- 0056：NT$ ${price56} (${sign56}${change56}%)
+- 006208：NT$ ${price6208} (${sign6208}${change6208}%)
+- 台積電 2330：NT$ ${tsmcPrice} (${tsmcSign}${tsmcChange}%)
+- 鴻海 2317：NT$ ${honhaiPrice} (${honhaiSign}${honhaiChange}%)
 
-【今日重大財經要聞與焦點事件】：
+【外盤參考（可與台股背離；今晚美股尚未開盤前勿說太滿）】：
+- 費半 ^SOX：${soxSign}${soxChange}%
+- 台積電 ADR TSM：${tsmSign}${tsmChange}%
+- 小那期 NQ=F：${nqSign}${nqChange}%
+
+【新聞僅供補充】：
 ${newsText || '暫無重大新聞'}
 
-【必須嚴格遵守的輸出格式】（直接輸出以下五行）：
-• 今日結構／明日觀察：【震盪偏多】或【震盪偏空】或【高檔震盪】（不要寫「明天一定漲／一定跌」這種神預測）
-• 今天漲跌核心原因：必須結合要聞用大白話講真因，禁止只講均線／回測／獲利回吐空話
-• 0056 / 006208 現況：一句話總結強弱
-• 能不能追：【可以逢低分批買】或【續抱不動，切勿追高】或【反彈減碼】或【不可追，等拉回】
-• 明日應對：依今天收盤方向給具體動作（偏紅→續抱／逢回接；偏黑→先別追／減一點；平盤→續抱觀察），並給一個關鍵觀察點位。
+【輸出格式｜只准五行】：
+• 今日結構／明日觀察：【震盪偏多】或【震盪偏空】或【高檔震盪】
+• 今天漲跌核心原因：用真實數據＋要聞，白話說明；有台／美背離要點出
+• 0056 / 006208 現況：一句話
+• 能不能追：溫和建議（續抱／拉回再接／先別追）
+• 明日應對：具體但不保證漲跌；語氣正常，不要嗆、不要喊盤
 
-【禁止】：裝神棍保證漲跌；技術面空話；投資盈虧自負／老手／勝率。`;
+【禁止】：明天一定漲／一定跌；只會跟美股喊；技術面空話；投資盈虧自負。`;
 
         const candidateModels = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.1-flash-lite'];
-        let text = null;
         for (const modelName of candidateModels) {
           try {
             const model = genAI.getGenerativeModel({
               model: modelName,
-              generationConfig: { temperature: 0.1 }
+              generationConfig: { temperature: 0.2 }
             });
             const res = await model.generateContent(prompt);
-            text = res.response.text().trim();
+            const text = sanitizePostVerdict(res.response.text().trim(), bias);
             if (text) {
               aiVerdict = text;
               break;
@@ -173,12 +266,11 @@ ${newsText || '暫無重大新聞'}
           }
         }
       } catch (geminiError) {
-        logger.warn('PostMarket', 'Gemini API 額度不足或暫時無法連線，啟用智慧型規則引擎產出分析: ' + geminiError.message);
+        logger.warn('PostMarket', 'Gemini 無法連線，改用規則引擎: ' + geminiError.message);
       }
     }
 
-    const dataLine = `加權 ${tseClose} (${tsePointsStr}/${tseSign}${tseChange}%)｜0056 ${sign56}${change56}%｜006208 ${sign6208}${change6208}%｜2330 ${tsmcSign}${tsmcChange}%`;
-    const pushBias = tseChange >= 0.3 ? 'bull' : tseChange <= -0.3 ? 'bear' : 'neutral';
+    const dataLine = `加權 ${tseClose} (${tsePointsStr}/${tseSign}${tseChange}%)｜0056 ${sign56}${change56}%｜006208 ${sign6208}${change6208}%｜2330 ${tsmcSign}${tsmcChange}%｜外盤 SOX ${soxSign}${soxChange}% TSM ${tsmSign}${tsmChange}%`;
     const html = `🎯 <b>財神熊｜14:05 盤後整理／明日觀察 — ${today}</b>
 
 <b>📌 今日收盤概況：</b>
@@ -186,6 +278,7 @@ ${newsText || '暫無重大新聞'}
 • <b>0056 元大高股息：</b><code>NT$ ${price56} (${sign56}${change56}%)</code>
 • <b>006208 富邦台50：</b><code>NT$ ${price6208} (${sign6208}${change6208}%)</code>
 • <b>台積電：</b><code>NT$ ${tsmcPrice} (${tsmcSign}${tsmcChange}%)</code>
+• <b>外盤參考：</b><code>費半 ${soxSign}${soxChange}%｜TSM ${tsmSign}${tsmChange}%｜NQ ${nqSign}${nqChange}%</code>
 ${holidaySection}
 ${aiVerdict}`;
 
@@ -193,8 +286,8 @@ ${aiVerdict}`;
     if (ok) {
       await savePushContext({
         type: 'postmarket',
-        bias: pushBias,
-        summary: pushBias === 'bull' ? '今日收紅，明日觀察偏多／續抱' : pushBias === 'bear' ? '今日收黑，明日先防禦不追' : '今日平盤附近，明日觀察震盪',
+        bias,
+        summary: bias === 'bull' ? '今日台股結構偏多，明日觀察續抱／逢回' : bias === 'bear' ? '今日台股結構偏弱，明日先防禦' : '今日震盪拉鋸，明日先觀察',
         dataLine,
         verdict: aiVerdict
       });

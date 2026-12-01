@@ -118,7 +118,7 @@ export const startRadarJobs = () => {
   // 🍱 12:00 午盤快報（已依指示停用主動推播，改由使用者在群組 @財神熊 查詢以節省免費額度）
   // cron.schedule('0 12 * * 1-5', async () => { ... });
 
-  // 🎯 14:05 唯一盤後推播：大盤指數明日漲跌預測（僅在正常交易日發送，連假休市絕不推播）
+  // 🎯 14:05 盤後推播：盤後整理／明日觀察（與 08:40 同一套財神熊口徑；連假休市不推播）
   cron.schedule('5 14 * * 1-5', async () => {
     if (isTradingDay()) {
       const todayDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date());
