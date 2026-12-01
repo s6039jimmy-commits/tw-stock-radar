@@ -72,12 +72,45 @@ function buildPostBias({ tseChange, tsmcChange, change6208, soxChange, tsmChange
   return { bias, score, note, divergeTwUpUsDown, divergeTwDownUsUp, twScore, usScore };
 }
 
+function chaseCallForPost(bias, tseChange, score) {
+  const tw = parseFloat(tseChange) || 0;
+  if (bias === 'bull') {
+    if (tw >= 1.0 || score >= 6) {
+      return {
+        chase: '【可以追】— 今日結構夠強，明日開穩就可偏多接；強勢股／006208 可跟。',
+        action: '【偏多操作／可接可加】— 開盤站穩今日收盤附近就能做；不必每次都喊不能追。'
+      };
+    }
+    return {
+      chase: '【可以逢回接】— 偏多但不必殺進去追高，拉回就接。',
+      action: '【偏多續抱，逢回加】— 方向偏多就要敢給動作，不是只會說不能追。'
+    };
+  }
+  if (bias === 'bear') {
+    if (tw <= -1.0 || score <= -6) {
+      return {
+        chase: '【不能追】— 今日偏弱，先別接刀。',
+        action: '【先防禦／減碼或空手】— 等止跌訊號再談進場。'
+      };
+    }
+    return {
+      chase: '【先別追】— 結構偏弱，等稳住再决定。',
+      action: '【防守為主】— 有持股先看守不守得住；空手先等。'
+    };
+  }
+  return {
+    chase: '【先看半小時再決定】— 今天沒一邊倒，開盤後看量價再選邊。',
+    action: '【有持股續抱，空手等方向】— 中性就等，不是預設不能追。'
+  };
+}
+
 function generatePostMarketRuleBased(ctx) {
   const {
     tseClose, tseChange, tsePointsStr, price56, change56, price6208, change6208,
     tsmcChange, soxChange, tsmChange, nqChange, topNewsTitle
   } = ctx;
-  const { bias, note } = buildPostBias(ctx);
+  const { bias, note, score } = buildPostBias(ctx);
+  const { chase, action } = chaseCallForPost(bias, tseChange, score);
   const newsBit = topNewsTitle ? `今天消息面也在看「${topNewsTitle}」。` : '';
   const dataBit = `加權 ${tseClose}（${tsePointsStr}／${fmtPct(tseChange)}%）、006208 ${fmtPct(change6208)}%、0056 ${fmtPct(change56)}%、2330 ${fmtPct(tsmcChange)}%；外盤參考費半 ${fmtPct(soxChange)}%、TSM ${fmtPct(tsmChange)}%、NQ ${fmtPct(nqChange)}%`;
 
@@ -85,9 +118,9 @@ function generatePostMarketRuleBased(ctx) {
     return [
       '• 今日結構／明日觀察：【震盪偏多】',
       `• 今天漲跌核心原因：${dataBit}。台股今日結構偏多。${note || ''}${newsBit}`,
-      `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%，跟著大盤節奏看即可。`,
-      '• 能不能追：【續抱為主，拉回再考慮接，不建議追高】',
-      '• 明日應對：【偏多續抱／逢回可接】— 先看加權能否站穩今日收盤附近；今晚美股若大變盤再調整。'
+      `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%。`,
+      `• 能不能追：${chase}`,
+      `• 明日應對：${action}`
     ].join('\n');
   }
 
@@ -95,18 +128,18 @@ function generatePostMarketRuleBased(ctx) {
     return [
       '• 今日結構／明日觀察：【震盪偏空】',
       `• 今天漲跌核心原因：${dataBit}。台股今日結構偏弱。${note || ''}${newsBit}`,
-      `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%，先看有沒有守住。`,
-      '• 能不能追：【先別追，等穩住再看】',
-      '• 明日應對：【先防禦／不急進場】— 盯今日低點與收盤附近；外盤若翻紅也不必立刻追。'
+      `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%。`,
+      `• 能不能追：${chase}`,
+      `• 明日應對：${action}`
     ].join('\n');
   }
 
   return [
     '• 今日結構／明日觀察：【高檔震盪／多空拉鋸】',
     `• 今天漲跌核心原因：${dataBit}。方向還沒一邊倒。${note || ''}${newsBit}`,
-    `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%，先觀察即可。`,
-    '• 能不能追：【續抱觀察，空手先不追】',
-    '• 明日應對：【續抱觀察】— 等明天開盤半小時量價再說，不硬猜漲跌。'
+    `• 0056 / 006208 現況：006208 ${fmtPct(change6208)}%，0056 ${fmtPct(change56)}%。`,
+    `• 能不能追：${chase}`,
+    `• 明日應對：${action}`
   ].join('\n');
 }
 
@@ -114,6 +147,11 @@ function sanitizePostVerdict(text, bias) {
   if (!text) return text;
   if (bias === 'bull' && /(明天一定跌|全面崩盤|趕快砍光|空方全面殺盤)/.test(text)) {
     logger.warn('PostMarket', 'AI 在偏多結構下過度唱空，改採規則引擎');
+    return null;
+  }
+  // 偏多時還只会写「不能追／不建議追」＝沒判斷，退回規則引擎
+  if (bias === 'bull' && /能不能追[：:].*(不能追|不建議追|先別追|不可追)/.test(text) && !/(可以追|可以逢回|可接|可加)/.test(text)) {
+    logger.warn('PostMarket', 'AI 偏多卻仍寫不能追，改採規則引擎');
     return null;
   }
   if (bias === 'bear' && /(明天一定漲|開高衝鋒|全力加倉買進)/.test(text)) {
@@ -208,10 +246,10 @@ export const runPostMarketScan = async () => {
     let aiVerdict = generatePostMarketRuleBased(ruleCtx);
 
     const biasDirective = bias === 'bull'
-      ? `【綜合判定＝偏多 score ${score}】以今日台股收盤為主。可寫震盪偏多／續抱。${note || ''} 不要神預測明天必漲，也不要只因外盤弱就改口崩盤。`
+      ? `【綜合判定＝偏多 score ${score}】「能不能追」必須給偏多答案：強勢寫【可以追】，普通偏多寫【可以逢回接】。禁止再寫「不能追／不建議追」。${note || ''}`
       : bias === 'bear'
-        ? `【綜合判定＝偏保守 score ${score}】以今日台股收盤為主。可寫震盪偏空／先防禦。${note || ''} 不要硬拗明天必大漲。`
-        : `【綜合判定＝中性 score ${score}】誠實寫震盪拉鋸。${note || '台股與外盤可能不同步，把背離講清楚。'} 不要保證漲跌。`;
+        ? `【綜合判定＝偏空 score ${score}】「能不能追」才寫【不能追】或【先別追】。${note || ''}`
+        : `【綜合判定＝中性 score ${score}】「能不能追」寫【先看半小時再決定】，不要預設不能追。${note || ''}`;
 
     if (process.env.GEMINI_API_KEY) {
       try {
@@ -241,12 +279,12 @@ ${newsText || '暫無重大新聞'}
 
 【輸出格式｜只准五行】：
 • 今日結構／明日觀察：【震盪偏多】或【震盪偏空】或【高檔震盪】
-• 今天漲跌核心原因：用真實數據＋要聞，白話說明；有台／美背離要點出
+• 今天漲跌核心原因：用真實數據＋要聞；有台／美背離要點出
 • 0056 / 006208 現況：一句話
-• 能不能追：溫和建議（續抱／拉回再接／先別追）
-• 明日應對：具體但不保證漲跌；語氣正常，不要嗆、不要喊盤
+• 能不能追：必須選邊——【可以追】／【可以逢回接】／【先看半小時再決定】／【先別追】／【不能追】；禁止每次都寫不能追
+• 明日應對：跟「能不能追」一致給動作；語氣正常，不要嗆
 
-【禁止】：明天一定漲／一定跌；只會跟美股喊；技術面空話；投資盈虧自負。`;
+【禁止】：明天一定漲／一定跌；偏多還說不能追；只會跟美股喊；投資盈虧自負。`;
 
         const candidateModels = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.1-flash-lite'];
         for (const modelName of candidateModels) {

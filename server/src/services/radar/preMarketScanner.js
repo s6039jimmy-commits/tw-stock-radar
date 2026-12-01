@@ -115,11 +115,12 @@ function generatePreMarketRuleBased(ctx) {
     const why = divergeUsDownTwUp
       ? '美股雖弱，但今晨本土試撮／期貨較強，先偏多看待台股開盤。'
       : '美股與今晨本土訊號大致同向偏多。';
+    const strong = (parseFloat(nqChange) || 0) >= 0.4 || (tsmcTrialPct !== null && parseFloat(tsmcTrialPct) >= 0.6);
     return [
       '• 開盤風向：【偏多／預估開高或偏強】',
-      '• 今天怎麼跟：【偏多觀察，續抱／逢回可接】',
+      `• 今天怎麼跟：${strong ? '【可以追／偏多接】' : '【可以逢回接】'}`,
       `• 依據：${dataBit}。${why}${note ? note : ''}${newsBit}`,
-      `• 今日應對：【偏多續抱／逢回可接】— 仍要看開盤後能否站穩昨收 ${tsePrevClose} 點。`
+      `• 今日應對：${strong ? '【偏多可接】' : '【偏多，逢回可接】'}— 開盤站穩昨收 ${tsePrevClose} 點附近就能做，不必只會說不能追。`
     ].join('\n');
   }
 
@@ -129,18 +130,18 @@ function generatePreMarketRuleBased(ctx) {
       : '美股與今晨本土訊號大致同向偏弱。';
     return [
       '• 開盤風向：【偏空／預估開低或偏弱】',
-      '• 今天怎麼跟：【先防禦，不急追】',
+      '• 今天怎麼跟：【先別追】',
       `• 依據：${dataBit}。${why}${note ? note : ''}${newsBit}`,
-      `• 今日應對：【先別追／防守為主】— 盯 ${tsePrevClose} 點有沒有守住。`
+      `• 今日應對：【先別追／防守】— 盯 ${tsePrevClose} 點有沒有守住。`
     ].join('\n');
   }
 
   const midWhy = note || '美股與台股開盤訊號還沒一邊倒，先看半小時。';
   return [
     '• 開盤風向：【平盤附近／多空拉鋸】',
-    '• 今天怎麼跟：【先看半小時，不預設立場】',
+    '• 今天怎麼跟：【先看半小時再決定】',
     `• 依據：${dataBit}。${midWhy}${newsBit}`,
-    `• 今日應對：【有持股續抱觀察，空手等開盤後量價】— 看 ${tsePrevClose} 點附近誰先出手。`
+    `• 今日應對：【先看半小時再選邊】— 不是預設不能追；看 ${tsePrevClose} 點附近誰先出手。`
   ].join('\n');
 }
 
@@ -148,6 +149,11 @@ function sanitizeAiVerdict(text, bias, meta = {}) {
   if (!text) return text;
   const out = text;
 
+  // 偏多時若還寫不能追／先別追，視為沒判斷
+  if (bias === 'bull' && /(不能追|先別追|不建議追|不可追)/.test(out) && !/(可以追|可以逢回|偏多可接|逢回可接)/.test(out)) {
+    logger.warn('PreMarket', 'AI 偏多卻仍寫不能追，改採規則引擎結果');
+    return null;
+  }
   // 只在「沒有背離、訊號同向」時，才擋明顯唱反調；有背離就允許 AI 講台股跟美股不同步
   if (bias === 'bull' && !meta.divergeUsUpTwDown) {
     const bearish = /(全面看跌|開低殺盤|空方全面|趕快減碼賣光)/;
@@ -242,10 +248,10 @@ export const runPreMarketScan = async (force = false) => {
     const newsText = (news || []).map((n, i) => `${i + 1}. ${n.title}`).join('\n');
 
     const biasDirective = bias === 'bull'
-      ? `【綜合判定＝偏多 score ${score}】可寫偏多／開高／續抱／逢回可接。${note || ''} 不要被單一負面標題蓋過整體數據；但也別寫成「只因為美股漲所以台股一定漲」。`
+      ? `【綜合判定＝偏多 score ${score}】今天怎麼跟／今日應對必須給【可以追】或【可以逢回接】，禁止寫「不能追／先別追」。${note || ''}`
       : bias === 'bear'
-        ? `【綜合判定＝偏空／偏保守 score ${score}】可寫偏空／開低／先防禦。${note || ''} 不要無腦喊多；但也別忽略本土若有抗跌訊號。`
-        : `【綜合判定＝中性／拉鋸 score ${score}】誠實寫平盤附近或多空拉鋸。${note || '美股與台股訊號可能不同步，把背離講清楚。'} 不要硬猜大漲大跌。`;
+        ? `【綜合判定＝偏空 score ${score}】今天才寫【先別追】。${note || ''}`
+        : `【綜合判定＝中性 score ${score}】寫【先看半小時再決定】，不要預設不能追。${note || ''}`;
 
     if (process.env.GEMINI_API_KEY) {
       try {
@@ -273,11 +279,11 @@ ${newsText || '暫無突發重大新聞'}
 
 【輸出格式｜只准四行】：
 • 開盤風向：【偏多／開高】或【偏空／開低】或【平盤附近】
-• 今天怎麼跟：一句溫和建議
-• 依據：用真實％數；若美股與試撮／期貨不同向，必須點出背離
-• 今日應對：偏多→續抱／逢回可接；偏空→先別追；中性→續抱觀察。不要保證漲跌。
+• 今天怎麼跟：必須選邊——【可以追】／【可以逢回接】／【先看半小時再決定】／【先別追】；禁止每次都寫不能追
+• 依據：用真實％數；美股與試撮／期貨不同向要點出背離
+• 今日應對：跟上一行一致給動作。不要保證漲跌。
 
-【禁止】：只會跟美股喊、或被新聞標題帶去唱反調；不要嗆人；不要提投資盈虧自負。`;
+【禁止】：偏多還說不能追；只會跟美股喊；被新聞標題帶去唱反調；投資盈虧自負。`;
 
         const candidateModels = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.1-flash-lite'];
         for (const modelName of candidateModels) {
