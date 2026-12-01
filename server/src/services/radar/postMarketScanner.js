@@ -24,30 +24,53 @@ function fmtPct(v) {
   return `${n >= 0 ? '+' : ''}${n.toFixed(2)}`;
 }
 
-/** 週五／颱風假等：明日非交易日時禁止講「明天／明日」 */
+/**
+ * 14:05 時間口徑：
+ * - 平常日、明日開盤 → 「明日」
+ * - 週五 → 「下周／下週一」
+ * - 平日但明日國定假日／颱風假／連假 → 「下個交易日」（禁止再講明日）
+ */
 export const getPostSessionLabels = () => {
   const tw = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Taipei' }));
   const tomorrow = new Date(tw);
   tomorrow.setDate(tomorrow.getDate() + 1);
   const isFriday = tw.getDay() === 5;
-  const tomorrowClosed = !isTradingDay(tomorrow); // 含週末、國定假日、颱風假
-  if (isFriday || tomorrowClosed) {
+  const tomorrowClosed = !isTradingDay(tomorrow); // 週末、國定假日、颱風假
+  const skipTomorrow = isFriday || tomorrowClosed;
+
+  if (isFriday) {
     return {
-      isFriday: true, // 沿用「禁明天」語意旗標
+      isFriday: true,
+      skipTomorrow: true,
+      observeLabel: '下周觀察',
+      actionLabel: '下周應對',
+      titleSuffix: '盤後整理／下周觀察',
+      nextOpen: '下週一開盤',
+      horizonWord: '下周',
+      banReason: '今天是週五，台股週末休市'
+    };
+  }
+  if (tomorrowClosed) {
+    return {
+      isFriday: false,
+      skipTomorrow: true,
       observeLabel: '下個交易日觀察',
       actionLabel: '下個交易日應對',
       titleSuffix: '盤後整理／下個交易日觀察',
-      nextOpen: isFriday ? '下週一開盤' : '下個交易日開盤',
-      horizonWord: isFriday ? '下周' : '下個交易日'
+      nextOpen: '下個交易日開盤',
+      horizonWord: '下個交易日',
+      banReason: '明日台股休市（國定假日／連假／颱風假）'
     };
   }
   return {
     isFriday: false,
+    skipTomorrow: false,
     observeLabel: '明日觀察',
     actionLabel: '明日應對',
     titleSuffix: '盤後整理／明日觀察',
     nextOpen: '明天開盤',
-    horizonWord: '明日'
+    horizonWord: '明日',
+    banReason: ''
   };
 };
 
@@ -174,8 +197,8 @@ function generatePostMarketRuleBased(ctx, session = getPostSessionLabels()) {
 
 function sanitizePostVerdict(text, bias, session = getPostSessionLabels()) {
   if (!text) return text;
-  if (session.isFriday && /(明天|明日)/.test(text)) {
-    logger.warn('PostMarket', '週五推播仍出現明天／明日，改採規則引擎');
+  if (session.skipTomorrow && /(明天|明日)/.test(text)) {
+    logger.warn('PostMarket', `明日休市口徑下仍出現明天／明日（${session.banReason || 'skipTomorrow'}），改採規則引擎`);
     return null;
   }
   if (bias === 'bull' && /(明天一定跌|全面崩盤|趕快砍光|空方全面殺盤)/.test(text)) {
@@ -201,7 +224,7 @@ export const runPostMarketScan = async () => {
   }
 
   const session = getPostSessionLabels();
-  logger.info('PostMarket', `📊 執行 14:05 ${session.titleSuffix}推播...${session.isFriday ? '（週五，改講下周）' : ''}`);
+  logger.info('PostMarket', `📊 執行 14:05 ${session.titleSuffix}推播...${session.skipTomorrow ? `（${session.banReason}，改講${session.horizonWord}）` : ''}`);
 
   const hasTarget = LINE_CHANNEL_ID || process.env.LINE_CHANNEL_ID || process.env.LINE_CHANNEL_ACCESS_TOKEN || (process.env.ENABLE_TELEGRAM === 'true' && process.env.TELEGRAM_CHAT_ID);
   if (!hasTarget) {
@@ -270,7 +293,7 @@ export const runPostMarketScan = async () => {
       tsmcChange, soxChange, tsmChange, nqChange, topNewsTitle: news?.[0]?.title
     };
     const { bias, score, note } = buildPostBias(ruleCtx, session);
-    logger.info('PostMarket', `14:05 風向 bias=${bias} score=${score} friday=${session.isFriday} note=${note || '-'} TW=${tseChange}% SOX=${soxChange}%`);
+    logger.info('PostMarket', `14:05 風向 bias=${bias} score=${score} skipTomorrow=${session.skipTomorrow} note=${note || '-'} TW=${tseChange}% SOX=${soxChange}%`);
 
     let aiVerdict = generatePostMarketRuleBased(ruleCtx, session);
 
@@ -280,8 +303,8 @@ export const runPostMarketScan = async () => {
         ? `【綜合判定＝偏空 score ${score}】「能不能追」才寫【不能追】或【先別追】。${note || ''}`
         : `【綜合判定＝中性 score ${score}】「能不能追」寫【先看半小時再決定】，不要預設不能追。${note || ''}`;
 
-    const fridayBan = session.isFriday
-      ? `\n【週五最高禁令】今天是週五，台股明天休市！全文禁止出現「明天」「明日」；一律改用「下周／下週一開盤／周末後」。標題與條目用「${session.observeLabel}」「${session.actionLabel}」。\n`
+    const nextDayBan = session.skipTomorrow
+      ? `\n【休市口徑最高禁令】${session.banReason}！全文禁止出現「明天」「明日」；一律改用「${session.horizonWord}／${session.nextOpen}」。標題與條目用「${session.observeLabel}」「${session.actionLabel}」。\n`
       : '';
 
     if (process.env.GEMINI_API_KEY) {
@@ -292,7 +315,7 @@ export const runPostMarketScan = async () => {
 今日台股已收盤。這則要和 08:40 盤前風向同一個人、同一套溫和語氣。
 重點是「今日結構＋${session.observeLabel}」，不是算命保證漲跌。
 台股今日收盤權重最高；美股／期貨只是參考，歷史上常有台股與美股不同步，遇到背離要明說。
-${fridayBan}
+${nextDayBan}
 ${biasDirective}
 
 【今日台股收盤（主軸）】：
@@ -317,7 +340,7 @@ ${newsText || '暫無重大新聞'}
 • 能不能追：必須選邊——【可以追】／【可以逢回接】／【先看半小時再決定】／【先別追】／【不能追】；禁止每次都寫不能追
 • ${session.actionLabel}：跟「能不能追」一致給動作；語氣正常，不要嗆；時間點用「${session.nextOpen}」
 
-【禁止】：保證漲跌；偏多還說不能追；只會跟美股喊；投資盈虧自負${session.isFriday ? '；禁止「明天／明日」' : ''}。`;
+【禁止】：保證漲跌；偏多還說不能追；只會跟美股喊；投資盈虧自負${session.skipTomorrow ? '；禁止「明天／明日」' : ''}。`;
 
         const candidateModels = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.1-flash-lite'];
         for (const modelName of candidateModels) {

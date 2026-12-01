@@ -43,7 +43,7 @@ export const runHolidayReminder = async (force = false) => {
 
 ${body}
 
-<code>明天若休市，08:40／14:05 戰報會暫停；恢復開盤再繼續追。</code>`;
+<code>明日若休市，08:40／14:05 戰報會暫停；下個交易日開盤再繼續追。</code>`;
 
   const ok = await sendHTML(html);
   logger.info('HolidayReminder', `23:00 休市提醒發送結果: ${ok ? '成功' : '失敗'}（${alerts?.length || 0} 則）`);
